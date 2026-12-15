@@ -3,6 +3,7 @@ import { DbClient } from "../dbClient.js";
 
 export interface ClearanceCodeRecord {
   code: string;
+  company_id?: string;
   account_id: string;
   action_type: string;
   amount_usdc: string;
@@ -14,6 +15,7 @@ export interface ClearanceCodeRecord {
 }
 
 export interface IssueClearanceCodeParams {
+  companyId?: string;
   accountId: string;
   actionType: string;
   amountUsdc: number | string;
@@ -24,6 +26,7 @@ export interface IssueClearanceCodeParams {
 
 export interface ValidateClearanceCodeParams {
   code: string;
+  companyId?: string;
   accountId: string;
   actionType: string;
   amountUsdc: number | string;
@@ -43,6 +46,7 @@ export class ClearanceCodeRepo {
     const ddl = `
       CREATE TABLE IF NOT EXISTS compliance_clearance_codes (
           code VARCHAR(64) PRIMARY KEY,
+          company_id VARCHAR(64) DEFAULT 'default_org',
           account_id VARCHAR(64) NOT NULL,
           action_type VARCHAR(64) NOT NULL,
           amount_usdc NUMERIC(18, 6) NOT NULL,
@@ -52,15 +56,36 @@ export class ClearanceCodeRepo {
           consumed_at TIMESTAMPTZ,
           recipient_address VARCHAR(42)
       );
+      ALTER TABLE compliance_clearance_codes
+          ADD COLUMN IF NOT EXISTS company_id VARCHAR(64) DEFAULT 'default_org';
+      CREATE INDEX IF NOT EXISTS idx_clearance_code_company ON compliance_clearance_codes(company_id);
       CREATE INDEX IF NOT EXISTS idx_clearance_code_status ON compliance_clearance_codes(is_consumed, expires_at);
       CREATE INDEX IF NOT EXISTS idx_clearance_code_account ON compliance_clearance_codes(account_id);
     `;
     await DbClient.query(ddl);
   }
 
+  private static async resolveCompanyId(accountId: string, companyId?: string): Promise<string> {
+    if (typeof companyId === "string" && companyId.trim()) {
+      return companyId.trim();
+    }
+    try {
+      const res = await DbClient.query<{ company_id?: string }>(
+        `SELECT company_id FROM treasury_accounts WHERE account_id = $1 LIMIT 1;`,
+        [accountId]
+      );
+      if (res.rows[0]?.company_id) {
+        return res.rows[0].company_id;
+      }
+    } catch {
+      // Fallback to default_org if treasury_accounts lookup is unavailable
+    }
+    return "default_org";
+  }
+
   /**
    * Issues a cryptographically unique clearance code, binding it to the specific
-   * account, action, amount, and expiration timestamp in PostgreSQL.
+   * tenant, account, action, amount, and expiration timestamp in PostgreSQL.
    */
   public static async issueCode(params: IssueClearanceCodeParams): Promise<ClearanceCodeRecord> {
     await this.ensureTableExists();
@@ -73,16 +98,18 @@ export class ClearanceCodeRepo {
     const amountStr = typeof params.amountUsdc === "number"
       ? params.amountUsdc.toFixed(6)
       : parseFloat(params.amountUsdc).toFixed(6);
+    const resolvedCompanyId = await this.resolveCompanyId(params.accountId, params.companyId);
 
     const text = `
       INSERT INTO compliance_clearance_codes (
-        code, account_id, action_type, amount_usdc,
+        code, company_id, account_id, action_type, amount_usdc,
         issued_at, expires_at, is_consumed, recipient_address
-      ) VALUES ($1, $2, $3, $4, NOW(), $5, false, $6)
+      ) VALUES ($1, $2, $3, $4, $5, NOW(), $6, false, $7)
       RETURNING *;
     `;
     const values = [
       code,
+      resolvedCompanyId,
       params.accountId,
       params.actionType,
       amountStr,
@@ -95,10 +122,16 @@ export class ClearanceCodeRepo {
   }
 
   /**
-   * Retrieves a clearance code record by primary key.
+   * Retrieves a clearance code record by primary key (optionally scoped by companyId).
    */
-  public static async getCode(code: string): Promise<ClearanceCodeRecord | null> {
+  public static async getCode(code: string, companyId?: string): Promise<ClearanceCodeRecord | null> {
     await this.ensureTableExists();
+    if (companyId) {
+      const text = `SELECT * FROM compliance_clearance_codes WHERE code = $1 AND company_id = $2 LIMIT 1;`;
+      const result = await DbClient.query(text, [code, companyId]);
+      if (result.rows.length === 0) return null;
+      return result.rows[0];
+    }
     const text = `SELECT * FROM compliance_clearance_codes WHERE code = $1 LIMIT 1;`;
     const result = await DbClient.query(text, [code]);
     if (result.rows.length === 0) return null;
@@ -164,6 +197,14 @@ export class ClearanceCodeRepo {
       };
     }
 
+    if (params.companyId && record.company_id && record.company_id !== params.companyId) {
+      return {
+        isValid: false,
+        reason: `Clearance code tenant mismatch: issued for company '${record.company_id}', but presented for '${params.companyId}'.`,
+        record,
+      };
+    }
+
     if (record.account_id !== params.accountId) {
       return {
         isValid: false,
@@ -204,8 +245,19 @@ export class ClearanceCodeRepo {
    * Marks a clearance code as consumed (single-use enforcement).
    * Atomically flips is_consumed from false to true.
    */
-  public static async consumeCode(code: string): Promise<boolean> {
+  public static async consumeCode(code: string, companyId?: string): Promise<boolean> {
     await this.ensureTableExists();
+    if (companyId) {
+      const text = `
+        UPDATE compliance_clearance_codes
+        SET is_consumed = true,
+            consumed_at = NOW()
+        WHERE code = $1 AND company_id = $2 AND is_consumed = false
+        RETURNING *;
+      `;
+      const result = await DbClient.query(text, [code, companyId]);
+      return result.rowCount !== null && result.rowCount > 0;
+    }
     const text = `
       UPDATE compliance_clearance_codes
       SET is_consumed = true,
@@ -226,7 +278,7 @@ export class ClearanceCodeRepo {
       return validation;
     }
 
-    const consumed = await this.consumeCode(params.code);
+    const consumed = await this.consumeCode(params.code, params.companyId);
     if (!consumed) {
       return {
         isValid: false,

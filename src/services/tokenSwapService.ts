@@ -100,7 +100,6 @@ export class TokenSwapService {
    * Enforces Arc L1 same-asset no-op rule.
    */
   public async estimateSwap(params: SwapEstimateParams): Promise<SwapEstimateResult> {
-    const { fromChain, fromToken, toChain, toToken, amount, slippage = 0.005 } = params;
     const fromChain = params.fromChain || "Arc";
     const toChain = params.toChain || "Arc";
     const { fromToken, toToken, amount, slippage = 0.005 } = params;
@@ -205,7 +204,6 @@ export class TokenSwapService {
     };
 
     // 1. Estimate route first
-    const estimate = await this.estimateSwap(params);
     const estimate = await this.estimateSwap(paramsWithDefaults);
 
     // 2. Enforce slippage guardrail

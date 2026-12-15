@@ -1,6 +1,9 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "crypto";
+import net from "node:net";
 import { keccak256, stringToHex } from "viem";
 import { ClearanceCodeRepo } from "../database/repos/clearanceCodeRepo.js";
+import { assertSafeExternalUrl, SsrfBlockedError } from "../security/ssrfGuard.js";
 import {
   LlmEngineConfig,
   LlmMessage,
@@ -19,6 +22,74 @@ export interface ILlmEngine {
   embedText(text: string): Promise<number[]>;
 }
 
+export type LlmRuntimeMode = "live" | "simulation";
+export type LlmRuntimeModeInput = LlmRuntimeMode | "simulated";
+
+export interface LlmRuntimeConfigPatch {
+  mode?: LlmRuntimeModeInput;
+  provider?: string;
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+}
+
+export interface LlmRuntimeConfig {
+  mode: LlmRuntimeMode;
+  provider: string;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  maskedApiKey?: string;
+}
+
+/**
+ * Deterministic 1536-dimensional embedding generator using normalized word-hash + SHA-256 projection.
+ * Guarantees that semantically similar texts have high cosine similarity and provides a safe
+ * fallback when live providers (e.g., OpenRouter) do not expose an /embeddings endpoint.
+ */
+export function generateDeterministicEmbedding(text: string, dim = 1536): number[] {
+  const embedding = new Array<number>(dim).fill(0);
+  const words = text.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    let hash = 0;
+    for (let j = 0; j < word.length; j++) {
+      hash = (hash << 5) - hash + word.charCodeAt(j);
+      hash |= 0;
+    }
+    const pos = Math.abs(hash) % dim;
+    embedding[pos] += 1.0;
+    const secondaryPos = Math.abs((hash * 31) ^ (i * 17)) % dim;
+    embedding[secondaryPos] += 0.5;
+  }
+
+  // Fallback SHA-256 seeding when text has no alphanumeric tokens
+  if (words.length === 0) {
+    const digest = crypto.createHash("sha256").update(text || "empty").digest();
+    for (let i = 0; i < digest.length; i++) {
+      const idx = (digest[i] * 6 + i) % dim;
+      embedding[idx] += (digest[i] / 255) - 0.5;
+    }
+  }
+
+  // L2 Normalize
+  let norm = 0;
+  for (let i = 0; i < dim; i++) {
+    norm += embedding[i] * embedding[i];
+  }
+  norm = Math.sqrt(norm);
+  if (norm > 0) {
+    for (let i = 0; i < dim; i++) {
+      embedding[i] = Number((embedding[i] / norm).toFixed(6));
+    }
+  } else {
+    embedding[0] = 1.0;
+  }
+
+  return embedding;
+}
+
 /**
  * Universal OpenAI-Compatible HTTP Engine
  * Communicates with OpenAI, DeepSeek, OpenRouter, vLLM, Ollama, Groq, etc.
@@ -33,16 +104,18 @@ export class UniversalOpenAiCompatibleEngine implements ILlmEngine {
 
   constructor(config: Partial<LlmEngineConfig> = {}) {
     this.apiKey =
-      config.apiKey ||
-      process.env.OPENROUTER_API_KEY ||
-      process.env.LLM_API_KEY ||
-      process.env.OPENAI_API_KEY ||
-      "";
+      config.apiKey !== undefined
+        ? config.apiKey
+        : process.env.OPENROUTER_API_KEY ||
+          process.env.LLM_API_KEY ||
+          process.env.OPENAI_API_KEY ||
+          "";
     this.baseUrl = (
-      config.baseUrl ||
-      process.env.OPENROUTER_BASE_URL ||
-      process.env.LLM_BASE_URL ||
-      "https://openrouter.ai/api/v1"
+      config.baseUrl !== undefined
+        ? config.baseUrl
+        : process.env.OPENROUTER_BASE_URL ||
+          process.env.LLM_BASE_URL ||
+          "https://openrouter.ai/api/v1"
     ).replace(/\/$/, "");
     this.model = config.model || process.env.LLM_MODEL || "cohere/north-mini-code:free";
     this.embeddingModel = config.embeddingModel || process.env.LLM_EMBEDDING_MODEL || "text-embedding-3-small";
@@ -84,10 +157,12 @@ export class UniversalOpenAiCompatibleEngine implements ILlmEngine {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
     }
 
+    await assertSafeExternalUrl(this.baseUrl);
     const res = await fetch(`${this.baseUrl}/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
+      redirect: "error",
     });
 
     if (!res.ok) {
@@ -123,22 +198,42 @@ export class UniversalOpenAiCompatibleEngine implements ILlmEngine {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
     }
 
-    const res = await fetch(`${this.baseUrl}/embeddings`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model: this.embeddingModel,
-        input: text,
-      }),
-    });
+    await assertSafeExternalUrl(this.baseUrl);
 
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`[LLM Engine] Embeddings error ${res.status}: ${errText}`);
+    try {
+      const res = await fetch(`${this.baseUrl}/embeddings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: this.embeddingModel,
+          input: text,
+        }),
+        redirect: "error",
+      });
+
+      if (!res.ok) {
+        console.warn(
+          `[LLM Engine] Embeddings HTTP ${res.status} from ${this.baseUrl}/embeddings; using deterministic 1536-dim fallback.`
+        );
+        return generateDeterministicEmbedding(text);
+      }
+
+      const json: any = await res.json();
+      const embedding = json?.data?.[0]?.embedding;
+      if (!Array.isArray(embedding) || embedding.length === 0) {
+        console.warn(
+          `[LLM Engine] Empty/invalid embedding payload from ${this.baseUrl}/embeddings; using deterministic 1536-dim fallback.`
+        );
+        return generateDeterministicEmbedding(text);
+      }
+
+      return embedding;
+    } catch (err: any) {
+      console.warn(
+        `[LLM Engine] Embeddings request failed (${err?.message || "unknown error"}); using deterministic 1536-dim fallback.`
+      );
+      return generateDeterministicEmbedding(text);
     }
-
-    const json: any = await res.json();
-    return json.data[0].embedding;
   }
 }
 
@@ -805,56 +900,529 @@ export class DeterministicSimulatedLlmEngine implements ILlmEngine {
    * Guarantees that semantically similar texts have high cosine similarity.
    */
   public async embedText(text: string): Promise<number[]> {
-    const dim = 1536;
-    const embedding = new Array<number>(dim).fill(0);
-    const words = text.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+    return generateDeterministicEmbedding(text, 1536);
+  }
+}
 
-    for (let i = 0; i < words.length; i++) {
-      const word = words[i];
-      let hash = 0;
-      for (let j = 0; j < word.length; j++) {
-        hash = (hash << 5) - hash + word.charCodeAt(j);
-        hash |= 0;
+interface InternalLlmRuntimeState {
+  mode: LlmRuntimeMode;
+  provider: string;
+  baseUrl: string;
+  model: string;
+  embeddingModel: string;
+  apiKey: string;
+}
+
+function maskApiKey(apiKey: string): string | undefined {
+  if (!apiKey) return undefined;
+  if (apiKey.length <= 8) return "****";
+  return `${apiKey.slice(0, 4)}...${apiKey.slice(-4)}`;
+}
+
+function buildInitialRuntimeState(): InternalLlmRuntimeState {
+  const apiKey =
+    process.env.OPENROUTER_API_KEY ||
+    process.env.LLM_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    "";
+
+  const envProvider = process.env.LLM_PROVIDER;
+  const provider =
+    envProvider ||
+    (process.env.OPENROUTER_API_KEY
+      ? "openrouter"
+      : apiKey
+      ? "openai"
+      : "simulation");
+
+  const mode: LlmRuntimeMode =
+    provider === "simulation" || !apiKey ? "simulation" : "live";
+
+  const baseUrl = (
+    process.env.OPENROUTER_BASE_URL ||
+    process.env.LLM_BASE_URL ||
+    "https://openrouter.ai/api/v1"
+  ).replace(/\/$/, "");
+
+  const model = process.env.LLM_MODEL || "cohere/north-mini-code:free";
+  const embeddingModel = process.env.LLM_EMBEDDING_MODEL || "text-embedding-3-small";
+
+  return {
+    mode,
+    provider,
+    baseUrl,
+    model,
+    embeddingModel,
+    apiKey,
+  };
+}
+
+interface TenantRuntimeEntry {
+  state: InternalLlmRuntimeState;
+  engine: UniversalOpenAiCompatibleEngine | null;
+}
+
+const DEFAULT_TENANT_KEY = "__default__";
+const llmTenantContext = new AsyncLocalStorage<string>();
+const tenantRuntimeMap = new Map<string, TenantRuntimeEntry>();
+const sharedSimulationEngine = new DeterministicSimulatedLlmEngine();
+
+function normalizeCompanyId(companyId?: string): string {
+  if (typeof companyId === "string") {
+    const trimmed = companyId.trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+  const contextual = llmTenantContext.getStore();
+  if (typeof contextual === "string" && contextual.trim().length > 0) {
+    return contextual.trim();
+  }
+  return DEFAULT_TENANT_KEY;
+}
+
+/**
+ * Runs an async/sync callback with a tenant-scoped LLM runtime context so shared
+ * coordinators/agents automatically resolve that tenant's LLM configuration.
+ */
+export function runWithLlmTenantContext<T>(companyId: string | undefined, fn: () => T): T {
+  const trimmed = typeof companyId === "string" ? companyId.trim() : "";
+  if (!trimmed) {
+    return fn();
+  }
+  return llmTenantContext.run(trimmed, fn);
+}
+
+function getOrCreateTenantEntry(companyId?: string): TenantRuntimeEntry {
+  const key = normalizeCompanyId(companyId);
+  let entry = tenantRuntimeMap.get(key);
+  if (!entry) {
+    entry = {
+      state: buildInitialRuntimeState(),
+      engine: null,
+    };
+    tenantRuntimeMap.set(key, entry);
+  }
+  return entry;
+}
+
+const SYNC_BLOCKED_EXACT_HOSTS = new Set([
+  "localhost",
+  "metadata.google.internal",
+  "metadata.goog",
+  "instance-data",
+]);
+
+const SYNC_BLOCKED_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".metadata.goog",
+  ".instance-data",
+];
+
+function isPrivateIpv4Tuple(o1: number, o2: number): boolean {
+  return (
+    o1 === 0 ||
+    o1 === 10 ||
+    (o1 === 100 && o2 >= 64 && o2 <= 127) ||
+    o1 === 127 ||
+    (o1 === 169 && o2 === 254) ||
+    (o1 === 172 && o2 >= 16 && o2 <= 31) ||
+    (o1 === 192 && o2 === 168) ||
+    o1 >= 224
+  );
+}
+
+/**
+ * Synchronous pre-validation for baseUrl before storing it in tenant state.
+ * Full async DNS-resolution validation via assertSafeExternalUrl() still runs
+ * in routes and immediately prior to every outbound fetch().
+ */
+function assertValidExternalBaseUrlSync(urlStr: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr.trim());
+  } catch {
+    throw new SsrfBlockedError("Invalid URL format.");
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new SsrfBlockedError(
+      `Disallowed URL protocol '${parsed.protocol}'. Only http: and https: are permitted.`
+    );
+  }
+
+  const unbracketed = parsed.hostname.replace(/^\[|\]$/g, "").split("%")[0].trim().toLowerCase();
+  const normalizedHost = unbracketed.replace(/\.+$/, "");
+  if (
+    !normalizedHost ||
+    SYNC_BLOCKED_EXACT_HOSTS.has(normalizedHost) ||
+    SYNC_BLOCKED_HOST_SUFFIXES.some((suffix) => normalizedHost.endsWith(suffix))
+  ) {
+    throw new SsrfBlockedError(
+      `Outbound request to internal or metadata host '${normalizedHost || parsed.hostname}' is blocked.`
+    );
+  }
+
+  const ipVersion = net.isIP(unbracketed);
+  if (ipVersion === 4) {
+    const octets = unbracketed.split(".").map(Number);
+    if (octets.length !== 4 || isPrivateIpv4Tuple(octets[0], octets[1])) {
+      throw new SsrfBlockedError(
+        `Outbound request blocked: IP address '${unbracketed}' is in a private, loopback, link-local, or reserved range.`
+      );
+    }
+  } else if (ipVersion === 6) {
+    const isUnspecifiedOrLoopback = unbracketed === "::" || unbracketed === "::1";
+    const isLinkLocalOrUlaOrMulticast =
+      unbracketed.startsWith("fe8") ||
+      unbracketed.startsWith("fe9") ||
+      unbracketed.startsWith("fea") ||
+      unbracketed.startsWith("feb") ||
+      unbracketed.startsWith("fc") ||
+      unbracketed.startsWith("fd") ||
+      unbracketed.startsWith("ff");
+    if (isUnspecifiedOrLoopback || isLinkLocalOrUlaOrMulticast || unbracketed.startsWith("::ffff:")) {
+      // Check mapped IPv4 in normalized URL hostname (e.g. ::ffff:7f00:1)
+      if (unbracketed.startsWith("::ffff:")) {
+        const mappedTail = unbracketed.slice("::ffff:".length);
+        const parts = mappedTail.split(":");
+        if (parts.length === 2) {
+          const hi = parseInt(parts[0], 16);
+          const lo = parseInt(parts[1], 16);
+          const o1 = (hi >> 8) & 0xff;
+          const o2 = hi & 0xff;
+          if (!Number.isNaN(hi) && !Number.isNaN(lo) && isPrivateIpv4Tuple(o1, o2)) {
+            throw new SsrfBlockedError(
+              `Outbound request blocked: IPv6 address '${unbracketed}' maps to a private or reserved IPv4 range.`
+            );
+          }
+        } else {
+          throw new SsrfBlockedError(
+            `Outbound request blocked: IPv6 address '${unbracketed}' is in a restricted range.`
+          );
+        }
+      } else {
+        throw new SsrfBlockedError(
+          `Outbound request blocked: IPv6 address '${unbracketed}' is in a private, loopback, link-local, or reserved range.`
+        );
       }
-      const pos = Math.abs(hash) % dim;
-      embedding[pos] += 1.0;
-      const secondaryPos = Math.abs((hash * 31) ^ (i * 17)) % dim;
-      embedding[secondaryPos] += 0.5;
+    }
+  }
+
+  return urlStr.trim().replace(/\/$/, "");
+}
+
+function getOrCreateActiveLiveEngine(companyId?: string): UniversalOpenAiCompatibleEngine {
+  const entry = getOrCreateTenantEntry(companyId);
+  if (!entry.engine) {
+    entry.engine = new UniversalOpenAiCompatibleEngine({
+      provider: entry.state.provider as any,
+      apiKey: entry.state.apiKey,
+      baseUrl: entry.state.baseUrl,
+      model: entry.state.model,
+      embeddingModel: entry.state.embeddingModel,
+    });
+  }
+  return entry.engine;
+}
+
+export function resolveActiveRuntimeEngine(companyId?: string): ILlmEngine {
+  const entry = getOrCreateTenantEntry(companyId);
+  if (entry.state.mode === "simulation") {
+    return sharedSimulationEngine;
+  }
+  return getOrCreateActiveLiveEngine(companyId);
+}
+
+/**
+ * Executes a single chat completion call against the tenant-scoped active runtime engine.
+ */
+export async function executeLlmCall(
+  messages: LlmMessage[],
+  tools?: LlmToolDefinition[],
+  options?: LlmOptions & { companyId?: string },
+  companyId?: string
+): Promise<LlmResponse> {
+  const effectiveCompanyId = companyId ?? options?.companyId;
+  return resolveActiveRuntimeEngine(effectiveCompanyId).chatCompletion(
+    messages,
+    tools,
+    options
+  );
+}
+
+function normalizeLlmRuntimeMode(mode: LlmRuntimeModeInput): LlmRuntimeMode {
+  return String(mode).trim().toLowerCase() === "live" ? "live" : "simulation";
+}
+
+/**
+ * Returns the current runtime LLM configuration for the specified tenant (with API key masked).
+ */
+export function getLlmRuntimeConfig(companyId?: string): LlmRuntimeConfig {
+  const { state } = getOrCreateTenantEntry(companyId);
+  return {
+    mode: state.mode,
+    provider: state.provider,
+    baseUrl: state.baseUrl,
+    model: state.model,
+    hasApiKey: state.apiKey.length > 0,
+    maskedApiKey: maskApiKey(state.apiKey),
+  };
+}
+
+/**
+ * Alias for getLlmRuntimeConfig() for runtime config API consumers.
+ */
+export function getRuntimeConfig(companyId?: string): LlmRuntimeConfig {
+  return getLlmRuntimeConfig(companyId);
+}
+
+/**
+ * Dynamically updates the tenant-scoped runtime LLM configuration (live vs simulation/simulated,
+ * provider, baseUrl, model, apiKey) without requiring a server restart.
+ */
+export function setLlmRuntimeConfig(
+  update: {
+    mode: LlmRuntimeModeInput;
+    provider?: string;
+    baseUrl?: string;
+    model?: string;
+    apiKey?: string;
+  },
+  companyId?: string
+): LlmRuntimeConfig {
+  const entry = getOrCreateTenantEntry(companyId);
+
+  let validatedBaseUrl: string | undefined;
+  if (update.baseUrl !== undefined && update.baseUrl.trim().length > 0) {
+    validatedBaseUrl = assertValidExternalBaseUrlSync(update.baseUrl);
+  }
+
+  const normalizedMode = normalizeLlmRuntimeMode(update.mode);
+  entry.state.mode = normalizedMode;
+
+  if (update.provider !== undefined) {
+    entry.state.provider = update.provider;
+  } else if (normalizedMode === "live" && entry.state.provider === "simulation") {
+    entry.state.provider = "openrouter";
+  } else if (normalizedMode === "simulation" && !update.provider) {
+    entry.state.provider = "simulation";
+  }
+
+  if (validatedBaseUrl !== undefined) {
+    entry.state.baseUrl = validatedBaseUrl;
+  }
+
+  if (update.model !== undefined && update.model.trim().length > 0) {
+    entry.state.model = update.model.trim();
+  }
+
+  if (update.apiKey !== undefined && update.apiKey.trim().length > 0) {
+    entry.state.apiKey = update.apiKey.trim();
+  }
+
+  // Invalidate cached live engine for this tenant only
+  entry.engine = null;
+
+  return getLlmRuntimeConfig(companyId);
+}
+
+/**
+ * Partially updates the tenant-scoped runtime LLM configuration without requiring a server restart.
+ */
+export function updateRuntimeConfig(
+  patch: LlmRuntimeConfigPatch,
+  companyId?: string
+): LlmRuntimeConfig {
+  const entry = getOrCreateTenantEntry(companyId);
+  return setLlmRuntimeConfig(
+    {
+      mode: patch.mode ?? entry.state.mode,
+      provider: patch.provider,
+      baseUrl: patch.baseUrl,
+      model: patch.model,
+      apiKey: patch.apiKey,
+    },
+    companyId
+  );
+}
+
+/**
+ * Performs a live or simulated connectivity health check against the tenant's configured LLM engine.
+ */
+export async function testLlmConnection(companyId?: string): Promise<{
+  ok: boolean;
+  mode: LlmRuntimeMode;
+  provider: string;
+  model: string;
+  latencyMs: number;
+  message: string;
+}> {
+  const startedAt = Date.now();
+  const cfg = getLlmRuntimeConfig(companyId);
+
+  if (cfg.mode === "simulation") {
+    try {
+      await sharedSimulationEngine.chatCompletion([
+        { role: "user", content: "Health check ping" },
+      ]);
+      return {
+        ok: true,
+        mode: "simulation",
+        provider: cfg.provider,
+        model: cfg.model,
+        latencyMs: Date.now() - startedAt,
+        message: "Deterministic simulation LLM engine is active and responsive.",
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        mode: "simulation",
+        provider: cfg.provider,
+        model: cfg.model,
+        latencyMs: Date.now() - startedAt,
+        message: err?.message || "Simulation engine check failed.",
+      };
+    }
+  }
+
+  try {
+    await assertSafeExternalUrl(cfg.baseUrl);
+    if (!cfg.hasApiKey) {
+      return {
+        ok: false,
+        mode: "live",
+        provider: cfg.provider,
+        model: cfg.model,
+        latencyMs: Date.now() - startedAt,
+        message: "Missing API key for live LLM provider.",
+      };
     }
 
-    // L2 Normalize
-    let norm = 0;
-    for (let i = 0; i < dim; i++) {
-      norm += embedding[i] * embedding[i];
-    }
-    norm = Math.sqrt(norm);
-    if (norm > 0) {
-      for (let i = 0; i < dim; i++) {
-        embedding[i] = Number((embedding[i] / norm).toFixed(6));
-      }
-    } else {
-      embedding[0] = 1.0;
-    }
-
-    return embedding;
+    const liveEngine = getOrCreateActiveLiveEngine(companyId);
+    const res = await liveEngine.chatCompletion(
+      [
+        { role: "system", content: "Reply with OK." },
+        { role: "user", content: "Ping" },
+      ],
+      undefined,
+      { maxTokens: 16, temperature: 0 }
+    );
+    const snippet = (res.content || "OK").trim().slice(0, 80);
+    return {
+      ok: true,
+      mode: "live",
+      provider: cfg.provider,
+      model: cfg.model,
+      latencyMs: Date.now() - startedAt,
+      message: `Connected successfully (${snippet})`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      mode: "live",
+      provider: cfg.provider,
+      model: cfg.model,
+      latencyMs: Date.now() - startedAt,
+      message: err?.message || "Live LLM connection test failed.",
+    };
   }
 }
 
 /**
- * Model-Agnostic LLM Engine Factory
+ * Runtime-switchable proxy engine that delegates to the tenant-scoped active live or simulated engine.
  */
-export function createLlmEngine(config?: Partial<LlmEngineConfig>): ILlmEngine {
+export class RuntimeSwitchableLlmEngine implements ILlmEngine {
+  private readonly boundCompanyId?: string;
+
+  constructor(companyId?: string) {
+    this.boundCompanyId =
+      typeof companyId === "string" && companyId.trim().length > 0
+        ? companyId.trim()
+        : undefined;
+  }
+
+  private resolveTargetCompanyId(explicitCompanyId?: string): string | undefined {
+    return explicitCompanyId ?? this.boundCompanyId;
+  }
+
+  public async chatCompletion(
+    messages: LlmMessage[],
+    tools?: LlmToolDefinition[],
+    options?: LlmOptions & { companyId?: string },
+    companyId?: string
+  ): Promise<LlmResponse> {
+    const targetCompanyId = this.resolveTargetCompanyId(companyId ?? options?.companyId);
+    return resolveActiveRuntimeEngine(targetCompanyId).chatCompletion(
+      messages,
+      tools,
+      options
+    );
+  }
+
+  public async embedText(text: string, companyId?: string): Promise<number[]> {
+    const targetCompanyId = this.resolveTargetCompanyId(companyId);
+    return resolveActiveRuntimeEngine(targetCompanyId).embedText(text);
+  }
+
+  public registerHandler(
+    handler: (messages: LlmMessage[], tools?: LlmToolDefinition[]) => LlmResponse | null
+  ): void {
+    sharedSimulationEngine.registerHandler(handler);
+  }
+
+  public getRuntimeConfig(companyId?: string): LlmRuntimeConfig {
+    return getLlmRuntimeConfig(this.resolveTargetCompanyId(companyId));
+  }
+
+  public updateRuntimeConfig(
+    patch: LlmRuntimeConfigPatch,
+    companyId?: string
+  ): LlmRuntimeConfig {
+    return updateRuntimeConfig(patch, this.resolveTargetCompanyId(companyId));
+  }
+}
+
+const sharedRuntimeSwitchableEngine = new RuntimeSwitchableLlmEngine();
+export const llmEngine = sharedRuntimeSwitchableEngine;
+
+/**
+ * Model-Agnostic LLM Engine Factory
+ * When called without explicit overrides (or with a companyId string), returns a runtime-switchable
+ * engine that respects tenant-scoped `getLlmRuntimeConfig(companyId)` / `setLlmRuntimeConfig(..., companyId)`.
+ */
+export function createLlmEngine(
+  configOrCompanyId?: Partial<LlmEngineConfig> | string,
+  companyId?: string
+): ILlmEngine {
+  if (typeof configOrCompanyId === "string") {
+    const trimmed = configOrCompanyId.trim();
+    return trimmed ? new RuntimeSwitchableLlmEngine(trimmed) : sharedRuntimeSwitchableEngine;
+  }
+
+  if (!configOrCompanyId || Object.keys(configOrCompanyId).length === 0) {
+    if (typeof companyId === "string" && companyId.trim().length > 0) {
+      return new RuntimeSwitchableLlmEngine(companyId.trim());
+    }
+    return sharedRuntimeSwitchableEngine;
+  }
+
+  const { state } = getOrCreateTenantEntry(companyId);
+
   const detectedKey =
-    config?.apiKey ||
+    configOrCompanyId.apiKey ||
+    state.apiKey ||
     process.env.OPENROUTER_API_KEY ||
     process.env.LLM_API_KEY ||
     process.env.GEMINI_API_KEY ||
     process.env.OPENAI_API_KEY;
 
   const provider =
-    config?.provider ||
-    process.env.LLM_PROVIDER ||
-    (detectedKey ? "openai" : "simulation");
+    configOrCompanyId.provider ||
+    (state.mode === "simulation" ? "simulation" : state.provider);
 
   if (provider === "simulation") {
     return new DeterministicSimulatedLlmEngine();
@@ -863,10 +1431,10 @@ export function createLlmEngine(config?: Partial<LlmEngineConfig>): ILlmEngine {
   return new UniversalOpenAiCompatibleEngine({
     provider: provider as any,
     apiKey: detectedKey,
-    baseUrl: config?.baseUrl || process.env.LLM_BASE_URL,
-    model: config?.model || process.env.LLM_MODEL,
-    embeddingModel: config?.embeddingModel || process.env.LLM_EMBEDDING_MODEL,
-    temperature: config?.temperature,
-    maxTokens: config?.maxTokens,
+    baseUrl: configOrCompanyId.baseUrl || state.baseUrl,
+    model: configOrCompanyId.model || state.model,
+    embeddingModel: configOrCompanyId.embeddingModel || state.embeddingModel,
+    temperature: configOrCompanyId.temperature,
+    maxTokens: configOrCompanyId.maxTokens,
   });
 }

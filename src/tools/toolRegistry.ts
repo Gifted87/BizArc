@@ -4,7 +4,7 @@ import { DbClient } from "../database/dbClient.js";
 import { LlmToolDefinition } from "../llm/types.js";
 import { VectorMemoryService } from "../memory/vectorMemoryService.js";
 import { DynamicRecordsService } from "../records/dynamicRecordsService.js";
-import { AccountIntelligenceService } from "../services/accountIntelligenceService.js";
+import { AccountIntelligenceService, AccountIntelligence, WaterfallCandidatePlan } from "../services/accountIntelligenceService.js";
 import { CentralTreasuryYieldVaultService } from "../contracts/centralTreasuryYieldVaultService.js";
 import { CentralTreasuryYieldVaultABI } from "../contracts/artifacts.js";
 import { ArcTransactionExecutor } from "../foundation/wallets/arcTransactionExecutor.js";
@@ -21,20 +21,36 @@ import { RecurringLiabilityService } from "../services/recurringLiabilityService
 import { PredictiveRefunderService, REDEMPTION_LEAD_TIME } from "../services/predictiveRefunderService.js";
 import { LedgerWitnessService } from "../services/ledgerWitnessService.js";
 import { ErpSyncRepo } from "../database/repos/erpSyncRepo.js";
-import { TreasuryAccountsRepo } from "../database/repos/treasuryAccountsRepo.js";
+import { TreasuryAccountsRepo, TreasuryAccountRecord } from "../database/repos/treasuryAccountsRepo.js";
 import { UnifiedAssetAggregatorService } from "../services/unifiedAssetAggregatorService.js";
 import { DisbursalRouterService } from "../services/disbursalRouterService.js";
 import { ErpReconciliationService } from "../services/erpReconciliationService.js";
-import { UnifiedOperationalStateService } from "../services/unifiedOperationalStateService.js";
+import { UnifiedOperationalStateService, UnifiedOperationalState } from "../services/unifiedOperationalStateService.js";
 import { AuditLogRepo } from "../database/repos/auditLogRepo.js";
 import { ProductionReadinessService } from "../services/productionReadinessService.js";
-import { LiabilityRepo } from "../database/repos/liabilityRepo.js";
+import { LiabilityRepo, LiabilityDbRecord } from "../database/repos/liabilityRepo.js";
+import { VendorMasterRepo, VendorMasterRecord } from "../database/repos/vendorMasterRepo.js";
+import { PermissionRequestRepo, PermissionRequestRecord } from "../database/repos/permissionRequestRepo.js";
+import { GovernanceRepo } from "../database/repos/governanceRepo.js";
+import { PolicyLoader } from "../config/policyLoader.js";
+import { TenantPolicyManager } from "../config/tenantPolicyManager.js";
+import { AccountLockManager } from "../foundation/events/lockManager.js";
+import { DynamicSafeToInvestRecord } from "../records/types.js";
 import { TokenSwapService } from "../services/tokenSwapService.js";
 import { FiatFundingService } from "../services/fiatFundingService.js";
 import { LiabilitySettingsService } from "../services/liabilitySettingsService.js";
 import { ManualDisbursalService } from "../services/manualDisbursalService.js";
 import { AccountFundingService } from "../services/accountFundingService.js";
 import { ClearanceCodeRepo } from "../database/repos/clearanceCodeRepo.js";
+
+class TenantAccessError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TenantAccessError";
+  }
+}
+
+const NON_TENANT_TOOLS = new Set<string>(["estimate_token_swap"]);
 
 export interface ToolExecutionResult {
   success: boolean;
@@ -114,6 +130,670 @@ export class ToolRegistry {
 
   public setComplianceAgent(complianceAgent: PolicyComplianceLlmAgent): void {
     this.complianceAgent = complianceAgent;
+  }
+
+  private async assertAccountBelongsToCompany(
+    accountId: string,
+    companyId: string
+  ): Promise<TreasuryAccountRecord> {
+    if (!accountId || typeof accountId !== "string" || !accountId.trim()) {
+      throw new TenantAccessError("TENANT_ACCESS_DENIED: accountId is required.");
+    }
+    const account = await TreasuryAccountsRepo.getAccountByIdAndCompany(accountId.trim(), companyId);
+    if (!account || account.company_id !== companyId) {
+      throw new TenantAccessError(
+        `TENANT_ACCESS_DENIED: Account '${accountId}' does not exist or does not belong to tenant '${companyId}'.`
+      );
+    }
+    return account;
+  }
+
+  private async assertVendorBelongsToCompany(
+    vendorId: string,
+    companyId: string
+  ): Promise<VendorMasterRecord> {
+    if (!vendorId || typeof vendorId !== "string" || !vendorId.trim()) {
+      throw new TenantAccessError("TENANT_ACCESS_DENIED: vendorId is required.");
+    }
+    const vendor = await VendorMasterRepo.getVendorById(vendorId.trim(), companyId);
+    if (!vendor || vendor.company_id !== companyId) {
+      throw new TenantAccessError(
+        `TENANT_ACCESS_DENIED: Vendor '${vendorId}' does not exist or does not belong to tenant '${companyId}'.`
+      );
+    }
+    return vendor;
+  }
+
+  private async assertVendorNoCrossTenantConflict(
+    vendorId: string,
+    companyId: string
+  ): Promise<VendorMasterRecord | null> {
+    if (!vendorId || typeof vendorId !== "string" || !vendorId.trim()) {
+      throw new TenantAccessError("TENANT_ACCESS_DENIED: vendorId is required.");
+    }
+    const existing = await VendorMasterRepo.getVendorById(vendorId.trim());
+    if (existing && (existing.company_id || "default_org") !== companyId) {
+      throw new TenantAccessError(
+        `TENANT_ACCESS_DENIED: Vendor '${vendorId}' belongs to another tenant.`
+      );
+    }
+    return existing;
+  }
+
+  private async assertLiabilityBelongsToCompany(
+    liabilityId: string,
+    companyId: string
+  ): Promise<LiabilityDbRecord> {
+    if (!liabilityId || typeof liabilityId !== "string" || !liabilityId.trim()) {
+      throw new TenantAccessError("TENANT_ACCESS_DENIED: liabilityId is required.");
+    }
+    const liability = await LiabilityRepo.getLiabilityByIdAndCompany(liabilityId.trim(), companyId);
+    if (!liability || liability.company_id !== companyId) {
+      throw new TenantAccessError(
+        `TENANT_ACCESS_DENIED: Liability '${liabilityId}' does not exist or does not belong to tenant '${companyId}'.`
+      );
+    }
+    return liability;
+  }
+
+  private async assertSprsBelongsToCompany(
+    requestId: string,
+    companyId: string
+  ): Promise<PermissionRequestRecord> {
+    if (!requestId || typeof requestId !== "string" || !requestId.trim()) {
+      throw new TenantAccessError("TENANT_ACCESS_DENIED: requestId is required.");
+    }
+    const sprs = await PermissionRequestRepo.getRequestById(requestId.trim(), companyId);
+    if (!sprs) {
+      throw new TenantAccessError(
+        `TENANT_ACCESS_DENIED: Permission request '${requestId}' does not exist or does not belong to tenant '${companyId}'.`
+      );
+    }
+    const rowCompanyId = sprs.company_id || (sprs.payload as any)?.companyId;
+    if (rowCompanyId !== companyId) {
+      throw new TenantAccessError(
+        `TENANT_ACCESS_DENIED: Permission request '${requestId}' does not belong to tenant '${companyId}'.`
+      );
+    }
+    return sprs;
+  }
+
+  private async assertBalanceOverridesBelongToCompany(
+    balanceOverrides: any,
+    companyId: string
+  ): Promise<void> {
+    if (!balanceOverrides || typeof balanceOverrides !== "object" || Array.isArray(balanceOverrides)) {
+      return;
+    }
+    for (const accId of Object.keys(balanceOverrides)) {
+      await this.assertAccountBelongsToCompany(accId, companyId);
+    }
+  }
+
+  private async assertClearanceCodeBelongsToCompany(
+    clearanceCode: string,
+    companyId: string
+  ): Promise<void> {
+    const existing = await ClearanceCodeRepo.getCode(clearanceCode);
+    if (existing && existing.company_id && existing.company_id !== companyId) {
+      throw new TenantAccessError(
+        `TENANT_ACCESS_DENIED: Clearance code '${clearanceCode}' does not belong to tenant '${companyId}'.`
+      );
+    }
+  }
+
+  private async buildTenantAccountBalances(companyId: string): Promise<Record<string, number>> {
+    const accounts = await TreasuryAccountsRepo.getAccountsByCompany(companyId);
+    const balances: Record<string, number> = {};
+    for (const acc of accounts) {
+      try {
+        const trip = await this.dynamicRecords.getTripartiteBalance(acc.account_id);
+        balances[acc.account_id] = parseFloat(trip.availableBalanceUsdc);
+      } catch {
+        balances[acc.account_id] = 0;
+      }
+    }
+    return balances;
+  }
+
+  private async planTenantWaterfallAllocation(
+    companyId: string,
+    requiredAmountUsdc: number,
+    balanceOverrides?: Record<string, { liquidUsdc?: number; investedUsyc?: number }>
+  ): Promise<WaterfallCandidatePlan> {
+    const accounts = await TreasuryAccountsRepo.getAccountsByCompany(companyId);
+    const allAccounts: AccountIntelligence[] = [];
+
+    for (const acc of accounts) {
+      const overrides = balanceOverrides?.[acc.account_id];
+      const intelligence = await this.accountIntelligence.getAccountIntelligence(acc.account_id, {
+        overrideLiquidBalance: overrides?.liquidUsdc,
+        overrideInvestedUsyc: overrides?.investedUsyc,
+      });
+      allAccounts.push(intelligence);
+    }
+
+    const eligibleAccounts = allAccounts.filter(
+      (a) =>
+        a.metadata.isActive &&
+        !a.metadata.excludeFromWaterfall &&
+        parseFloat(a.solvencyMetrics.freeCapitalTotalUsdc) > 0
+    );
+
+    eligibleAccounts.sort(
+      (a, b) =>
+        parseFloat(b.solvencyMetrics.freeCapitalTotalUsdc) -
+        parseFloat(a.solvencyMetrics.freeCapitalTotalUsdc)
+    );
+
+    let remainingNeeded = requiredAmountUsdc;
+    const allocationPlan: Array<{
+      accountId: string;
+      allocateAmountUsdc: number;
+      remainingFreeCapitalUsdc: number;
+    }> = [];
+    let totalAvailableUsdc = 0;
+
+    for (const candidate of eligibleAccounts) {
+      const freeCapital = parseFloat(candidate.solvencyMetrics.freeCapitalTotalUsdc);
+      totalAvailableUsdc += freeCapital;
+
+      if (remainingNeeded > 0) {
+        const allocate = Math.min(remainingNeeded, freeCapital);
+        remainingNeeded -= allocate;
+        allocationPlan.push({
+          accountId: candidate.metadata.accountId,
+          allocateAmountUsdc: Number(allocate.toFixed(6)),
+          remainingFreeCapitalUsdc: Number((freeCapital - allocate).toFixed(6)),
+        });
+      }
+    }
+
+    const isFullyFundable = remainingNeeded <= 0.0000001;
+    return {
+      eligibleAccounts,
+      allocationPlan,
+      totalAvailableUsdc: Number(totalAvailableUsdc.toFixed(6)),
+      isFullyFundable,
+      shortfallUsdc: isFullyFundable ? undefined : Number(remainingNeeded.toFixed(6)),
+    };
+  }
+
+  private async getTenantOperationalState(
+    companyId: string,
+    args: Record<string, any>
+  ): Promise<UnifiedOperationalState> {
+    const horizonDays = args.horizonDays ?? 30;
+    const accountId = typeof args.accountId === "string" && args.accountId.trim() ? args.accountId.trim() : undefined;
+
+    let activeProfile = PolicyLoader.getActiveProfile().profileName;
+    let profile = PolicyLoader.getActiveProfile().profile;
+    try {
+      const dyn = await GovernanceRepo.getDynamicPolicy(companyId);
+      if (dyn?.profile) {
+        activeProfile = dyn.profileName || activeProfile;
+        profile = dyn.profile;
+      } else {
+        profile = await TenantPolicyManager.getInstance().getActiveProfile(companyId);
+      }
+    } catch {
+      // Fallback to active template if tenant policy synthesis fails
+    }
+
+    const companyDistribution = await this.assetAggregator.aggregateCompanyAssets(
+      args.balanceOverrides,
+      companyId
+    );
+    const filteredAccounts = accountId
+      ? companyDistribution.accountsDistribution.filter((a) => a.accountId === accountId)
+      : companyDistribution.accountsDistribution;
+
+    const now = new Date();
+    const horizonEnd = new Date(now.getTime() + horizonDays * 86400 * 1000);
+
+    const liabilityParams: any[] = [companyId];
+    let liabilitiesQuery = `
+      SELECT liability_id, account_id, vendor_id, title, category, amount_usdc, due_date,
+             status, payout_address, source_invoice_hash, source_po_hash, created_at, updated_at
+      FROM account_liabilities
+      WHERE company_id = $1
+    `;
+    if (accountId) {
+      liabilityParams.push(accountId);
+      liabilitiesQuery += ` AND account_id = $2`;
+    }
+    liabilitiesQuery += ` ORDER BY due_date ASC;`;
+
+    const liabilitiesRes = await DbClient.query(liabilitiesQuery, liabilityParams);
+    const allLiabilities = liabilitiesRes.rows;
+
+    let totalUpcomingRaw = 0n;
+    let totalOverdueRaw = 0n;
+    let activeScheduledCount = 0;
+    let disbursedCount = 0;
+    const categoryTotalsRaw: Record<string, bigint> = {};
+    const upcomingItems: UnifiedOperationalState["liabilities"]["upcomingItems"] = [];
+
+    for (const row of allLiabilities) {
+      const rawAmt = this.dynamicRecords.parseUsdcToRaw(String(row.amount_usdc));
+      const dueDate = new Date(row.due_date);
+      const isOverdue = dueDate < now && ["SCHEDULED", "AWAITING_APPROVAL"].includes(row.status);
+      const category = row.category || "GENERAL";
+
+      if (row.status === "SCHEDULED" || row.status === "AWAITING_APPROVAL") {
+        activeScheduledCount++;
+        if (dueDate <= horizonEnd) {
+          totalUpcomingRaw += rawAmt;
+          categoryTotalsRaw[category] = (categoryTotalsRaw[category] || 0n) + rawAmt;
+        }
+        if (isOverdue) {
+          totalOverdueRaw += rawAmt;
+        }
+      } else if (row.status === "DISBURSED") {
+        disbursedCount++;
+      }
+
+      if (dueDate <= horizonEnd || isOverdue) {
+        upcomingItems.push({
+          liabilityId: row.liability_id,
+          accountId: row.account_id,
+          vendorId: row.vendor_id,
+          title: row.title,
+          category,
+          amountUsdc: this.dynamicRecords.formatRawToUsdc(rawAmt),
+          amountRaw: rawAmt,
+          dueDate: dueDate.toISOString(),
+          isOverdue,
+          status: row.status,
+          payoutAddress: row.payout_address,
+        });
+      }
+    }
+
+    const categoryBreakdown: Record<string, string> = {};
+    for (const [cat, rawVal] of Object.entries(categoryTotalsRaw)) {
+      categoryBreakdown[cat] = this.dynamicRecords.formatRawToUsdc(rawVal);
+    }
+
+    const invRules = profile.investment_rules;
+    const accountSafeRecords: UnifiedOperationalState["safeToInvestHorizon"]["accountRecords"] = [];
+    for (const acc of filteredAccounts) {
+      const safeRecord: DynamicSafeToInvestRecord = await this.dynamicRecords.calculateSafeToInvest(
+        acc.accountId,
+        horizonDays * 86400,
+        acc.protectedReserveUsdc,
+        acc.liquidRaw,
+        acc.investedRaw
+      );
+
+      let recordStatus: "SAFE_TO_INVEST" | "RECALL_REQUIRED" | "BALANCED" = "BALANCED";
+      if (safeRecord.safeToInvestRaw > 0n) {
+        recordStatus = "SAFE_TO_INVEST";
+      } else if (safeRecord.status === "RECALL_REQUIRED") {
+        recordStatus = "RECALL_REQUIRED";
+      }
+
+      accountSafeRecords.push({
+        accountId: acc.accountId,
+        operatingFloorUsdc: acc.minOperatingFloorUsdc,
+        safetyBufferRatio: acc.safetyBufferRatio,
+        protectedReserveUsdc: acc.protectedReserveUsdc,
+        safeToInvestUsdc: safeRecord.safeToInvestUsdc,
+        safeToInvestRaw: safeRecord.safeToInvestRaw,
+        status: recordStatus,
+      });
+    }
+
+    const syncRes = await DbClient.query(
+      `SELECT sync_id, system_type, account_id, entity_type, last_sync_timestamp,
+              last_synced_document_id, sync_checkpoint_data, status
+       FROM erp_sync_state
+       WHERE company_id = $1
+       ${accountId ? "AND account_id = $2" : ""}
+       ORDER BY last_sync_timestamp DESC
+       LIMIT 20;`,
+      accountId ? [companyId, accountId] : [companyId]
+    );
+
+    const erpNextCheckpoints = syncRes.rows.filter((r: any) => r.system_type === "ERPNEXT");
+    const odooCheckpoints = syncRes.rows.filter((r: any) => r.system_type === "ODOO");
+    const unreconciledCheckpoints = syncRes.rows.filter((r: any) => r.status === "FAILED");
+    const allMatchesVerified = syncRes.rows.every((r: any) => {
+      const data = typeof r.sync_checkpoint_data === "string"
+        ? JSON.parse(r.sync_checkpoint_data)
+        : r.sync_checkpoint_data;
+      return data?.threeWayMatchVerified !== false;
+    });
+    const overallErpStatus: "SYNCED" | "DEGRADED" | "DESYNCHRONIZED" =
+      unreconciledCheckpoints.length > 0 ? "DEGRADED" : "SYNCED";
+
+    const recentCheckpoints = syncRes.rows.map((r: any) => {
+      const data = typeof r.sync_checkpoint_data === "string"
+        ? JSON.parse(r.sync_checkpoint_data)
+        : (r.sync_checkpoint_data || {});
+      return {
+        syncId: r.sync_id,
+        systemType: r.system_type,
+        accountId: r.account_id,
+        entityType: r.entity_type,
+        lastSyncTimestamp: new Date(r.last_sync_timestamp).toISOString(),
+        lastSyncedDocumentId: r.last_synced_document_id,
+        status: r.status,
+        invoiceId: data.invoiceId,
+        txHash: data.txHash,
+        odooPaymentId: data.odooPaymentId,
+        threeWayMatchVerified: data.threeWayMatchVerified,
+      };
+    });
+
+    const tenantJournalEntries = await MasterJournalRepo.getEntriesByCompany(companyId, 1000);
+    let chainIntegrityVerified = true;
+    let prevSeq: bigint | null = null;
+    let prevHash: string | null = null;
+    for (const entry of tenantJournalEntries) {
+      const seq = BigInt(entry.sequence_id || "0");
+      if (prevSeq !== null && prevHash !== null && seq === prevSeq + 1n) {
+        if (entry.previous_hash !== prevHash) {
+          chainIntegrityVerified = false;
+          break;
+        }
+      }
+      const recomputed = MasterJournalRepo.computeHash({
+        previousHash: entry.previous_hash,
+        accountId: entry.account_id,
+        actionType: entry.action_type,
+        debitAccount: entry.debit_account,
+        creditAccount: entry.credit_account,
+        amountUsdc: Number(entry.amount_usdc),
+        documentRef: entry.document_ref,
+        timestampIso: new Date(entry.timestamp!).toISOString(),
+      });
+      if (recomputed !== entry.current_hash) {
+        chainIntegrityVerified = false;
+        break;
+      }
+      prevSeq = seq;
+      prevHash = entry.current_hash;
+    }
+
+    const latestJournal = tenantJournalEntries.length > 0
+      ? tenantJournalEntries[tenantJournalEntries.length - 1]
+      : null;
+    const currentSequenceId = latestJournal ? Number(latestJournal.sequence_id || 0) : 0;
+    const headBlockHash = latestJournal ? latestJournal.current_hash : "0".repeat(64);
+
+    const auditLimit = args.includeAuditHistoryLimit ?? 15;
+    const auditRes = await DbClient.query(
+      `SELECT log_id, account_id, timestamp, action_type, amount_usdc, is_autonomous, tx_hash, reason
+       FROM account_agent_audit_log
+       WHERE company_id = $1
+       ${accountId ? "AND account_id = $2" : ""}
+       ORDER BY timestamp DESC
+       LIMIT $${accountId ? 3 : 2};`,
+      accountId ? [companyId, accountId, auditLimit] : [companyId, auditLimit]
+    );
+
+    let autonomousCount = 0;
+    let humanCount = 0;
+    const recentAuditEvents: UnifiedOperationalState["auditState"]["auditLog"]["recentAuditEvents"] = [];
+    for (const row of auditRes.rows) {
+      if (row.is_autonomous) autonomousCount++;
+      else humanCount++;
+      recentAuditEvents.push({
+        logId: row.log_id,
+        accountId: row.account_id,
+        actionType: row.action_type,
+        amountUsdc: Number(row.amount_usdc),
+        isAutonomous: Boolean(row.is_autonomous),
+        txHash: row.tx_hash,
+        reason: row.reason,
+        createdAt: new Date(row.timestamp).toISOString(),
+      });
+    }
+
+    const dailyCap = profile.spending_limits?.daily_hard_cap_usdc ?? 5000;
+    const perTxCap = profile.spending_limits?.single_tx_human_gate_threshold_usdc ?? 500;
+    const dailySpendRes = await DbClient.query(
+      `SELECT COALESCE(SUM(amount_usdc), 0) AS daily_spent, COUNT(*) as settled_count
+       FROM master_system_journal
+       WHERE company_id = $1
+         AND timestamp >= NOW() - INTERVAL '24 hours'
+         AND action_type IN ('DISBURSAL_PAYMENT', 'DISBURSAL_SETTLEMENT')
+         ${accountId ? "AND account_id = $2" : ""};`,
+      accountId ? [companyId, accountId] : [companyId]
+    );
+    const dailySpent = parseFloat(dailySpendRes.rows[0]?.daily_spent || "0");
+    const settled24hCount = parseInt(dailySpendRes.rows[0]?.settled_count || "0", 10);
+    const dailyRemaining = Math.max(0, dailyCap - dailySpent);
+
+    const pendingRequests = await PermissionRequestRepo.getPendingRequests(companyId);
+    const approvedRequestsRes = await DbClient.query(
+      `SELECT request_id, action_type, amount_usdc, created_at, status
+       FROM permission_requests
+       WHERE status = 'APPROVED'
+         AND (company_id = $1 OR payload->>'companyId' = $1)
+       ORDER BY created_at DESC
+       LIMIT 10;`,
+      [companyId]
+    );
+
+    const activeAccountLocks: string[] = [];
+    for (const acc of filteredAccounts) {
+      if (AccountLockManager.isLocked(acc.accountId)) {
+        activeAccountLocks.push(acc.accountId);
+      }
+    }
+
+    return {
+      timestamp: new Date().toISOString(),
+      activeProfile,
+      currency: "USDC",
+      balances: {
+        totalLiquidUsdc: companyDistribution.totalLiquidUsdc,
+        totalLiquidRaw: companyDistribution.totalLiquidRaw,
+        totalInvestedUsyc: companyDistribution.totalInvestedUsyc,
+        totalInvestedRaw: companyDistribution.totalInvestedRaw,
+        totalEffectiveUsdc: companyDistribution.companyTotalNetWorthUsdc,
+        totalEffectiveRaw: companyDistribution.companyTotalNetWorthRaw,
+        tripartiteInvariantVerified:
+          companyDistribution.totalLiquidRaw + companyDistribution.totalInvestedRaw ===
+          companyDistribution.companyTotalNetWorthRaw,
+        solvencyHealth: {
+          isSolvent: companyDistribution.solvencyHealth.isSolvent,
+          totalSurplusUsdc: companyDistribution.solvencyHealth.totalSurplusUsdc,
+          totalSurplusRaw: companyDistribution.solvencyHealth.totalSurplusRaw,
+          healthRatio: companyDistribution.solvencyHealth.healthRatio,
+        },
+        accounts: filteredAccounts.map((a) => ({
+          accountId: a.accountId,
+          name: a.name,
+          role: a.role,
+          chain: a.chain,
+          walletAddress: a.address,
+          liquidUsdc: a.liquidUsdc,
+          liquidRaw: a.liquidRaw,
+          investedUsyc: a.investedUsyc,
+          investedRaw: a.investedRaw,
+          totalEffectiveUsdc: a.totalEffectiveUsdc,
+          totalEffectiveRaw: a.totalEffectiveRaw,
+          freeCapitalUsdc: a.freeCapitalUsdc,
+          freeCapitalRaw: a.freeCapitalRaw,
+          safeToInvestUsdc: a.safeToInvestUsdc,
+          safeToInvestRaw: a.safeToInvestRaw,
+          protectedReserveUsdc: a.protectedReserveUsdc,
+          protectedReserveRaw: a.protectedReserveRaw,
+          excludeFromWaterfall: a.excludeFromWaterfall,
+          isActive: a.isActive,
+        })),
+      },
+      liabilities: {
+        totalUpcoming30dUsdc: this.dynamicRecords.formatRawToUsdc(totalUpcomingRaw),
+        totalUpcoming30dRaw: totalUpcomingRaw,
+        totalOverdueUsdc: this.dynamicRecords.formatRawToUsdc(totalOverdueRaw),
+        totalOverdueRaw,
+        totalLiabilitiesCount: allLiabilities.length,
+        activeScheduledCount,
+        disbursedCount,
+        categoryBreakdown,
+        upcomingItems,
+      },
+      safeToInvestHorizon: {
+        evaluationHorizonDays: horizonDays,
+        totalProtectedReserveUsdc: companyDistribution.totalProtectedReserveUsdc,
+        totalProtectedReserveRaw: companyDistribution.totalProtectedReserveRaw,
+        totalSafeToInvestUsdc: companyDistribution.totalFreeCapitalUsdc,
+        totalSafeToInvestRaw: companyDistribution.totalFreeCapitalRaw,
+        totalFreeCapitalUsdc: companyDistribution.totalFreeCapitalUsdc,
+        totalFreeCapitalRaw: companyDistribution.totalFreeCapitalRaw,
+        hysteresis: {
+          investHysteresisBandUsdc: invRules.invest_hysteresis_band_usdc,
+          recallHysteresisBandUsdc: invRules.recall_hysteresis_band_usdc,
+          minSweepAmountUsdc: invRules.min_sweep_amount_usdc,
+        },
+        accountRecords: accountSafeRecords,
+      },
+      erpSyncStatus: {
+        overallStatus: overallErpStatus,
+        lastSyncTimestamp: recentCheckpoints[0]?.lastSyncTimestamp,
+        threeWayMatchIntegrity: allMatchesVerified,
+        unreconciledCount: unreconciledCheckpoints.length,
+        erpNext: {
+          status: erpNextCheckpoints.length > 0 ? "CONNECTED" : "DISCONNECTED",
+          lastDocName: recentCheckpoints.find((c) => c.systemType === "ERPNEXT")?.lastSyncedDocumentId,
+          syncedCount: erpNextCheckpoints.length,
+        },
+        odoo: {
+          status: odooCheckpoints.length > 0 ? "CONNECTED" : "DISCONNECTED",
+          lastPaymentId: recentCheckpoints.find((c) => c.systemType === "ODOO")?.odooPaymentId,
+          syncedCount: odooCheckpoints.length,
+        },
+        recentCheckpoints,
+      },
+      auditState: {
+        masterJournal: {
+          totalVouchersCount: tenantJournalEntries.length,
+          currentSequenceId,
+          headBlockHash,
+          genesisPreviousHash: "0".repeat(64),
+          chainIntegrityVerified,
+        },
+        auditLog: {
+          totalAuditEntries: auditRes.rows.length,
+          autonomousActionsCount: autonomousCount,
+          humanSupervisedActionsCount: humanCount,
+          recentAuditEvents,
+        },
+      },
+      transactionState: {
+        spendingLimits: {
+          dailyHardCapUsdc: dailyCap.toFixed(6),
+          dailySpent24hUsdc: dailySpent.toFixed(6),
+          dailyRemainingUsdc: dailyRemaining.toFixed(6),
+          singleTxHumanThresholdUsdc: perTxCap.toFixed(6),
+        },
+        pendingSprs: {
+          count: pendingRequests.length,
+          requests: pendingRequests.map((r) => ({
+            requestId: r.request_id,
+            actionType: r.action_type,
+            amountUsdc: r.amount_usdc,
+            reason: r.reason,
+            createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+            conflictingPolicy: (r.payload as any)?.conflicting_policy,
+          })),
+        },
+        authorizedIntents: {
+          count: approvedRequestsRes.rows.length,
+          requests: approvedRequestsRes.rows.map((r: any) => ({
+            requestId: r.request_id,
+            actionType: r.action_type,
+            amountUsdc: Number(r.amount_usdc),
+            authorizedAt: new Date(r.created_at).toISOString(),
+          })),
+        },
+        activeAccountLocks,
+        settledDisbursals24hCount: settled24hCount,
+      },
+    };
+  }
+
+  private async disarmTenantCircuitBreaker(
+    companyId: string,
+    adminEmail: string,
+    clearanceCode: string
+  ): Promise<{ companyId: string; circuitBreakerActive: boolean; status: string }> {
+    const trimmedCode = typeof clearanceCode === "string" ? clearanceCode.trim() : "";
+    if (!trimmedCode) {
+      throw new TenantAccessError("FORBIDDEN: Valid administrative clearance code is required.");
+    }
+
+    let authorized = false;
+
+    const expectedKey = process.env.EMERGENCY_DISARM_CLEARANCE_KEY;
+    if (expectedKey && expectedKey.trim().length > 0) {
+      const providedBuf = Buffer.from(trimmedCode, "utf8");
+      const expectedBuf = Buffer.from(expectedKey, "utf8");
+      if (providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+        authorized = true;
+      }
+    }
+
+    if (!authorized) {
+      const clearanceKey = `clearance:${companyId}`;
+      const stored = await GovernanceRepo.getDynamicPolicy(clearanceKey);
+      const codesList: any[] = Array.isArray(stored?.profile) ? stored.profile : [];
+      const providedHash = crypto.createHash("sha256").update(trimmedCode).digest("hex");
+      const nowMs = Date.now();
+      const idx = codesList.findIndex(
+        (c) =>
+          c &&
+          !c.used &&
+          typeof c.codeHash === "string" &&
+          c.codeHash === providedHash &&
+          (!c.expiresAt || new Date(c.expiresAt).getTime() > nowMs)
+      );
+      if (idx >= 0) {
+        authorized = true;
+        const updatedList = codesList.map((c, i) =>
+          i === idx ? { ...c, used: true, usedAt: new Date().toISOString() } : c
+        );
+        await GovernanceRepo.setDynamicPolicy("CLEARANCE_CODES", updatedList, clearanceKey);
+      }
+    }
+
+    if (!authorized) {
+      throw new TenantAccessError(
+        "FORBIDDEN: Invalid or unconfigured emergency disarm clearance code."
+      );
+    }
+
+    await DbClient.query(
+      `INSERT INTO system_governance_state (
+         id, circuit_breaker_active, emergency_reason, emergency_triggered_at, updated_at
+       ) VALUES ($1, FALSE, NULL, NULL, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         circuit_breaker_active = FALSE,
+         emergency_reason = NULL,
+         emergency_triggered_at = NULL,
+         updated_at = NOW();`,
+      [companyId]
+    );
+
+    await MasterJournalRepo.appendEntry({
+      account_id: "SYSTEM_CIRCUIT_BREAKER",
+      company_id: companyId,
+      action_type: "CIRCUIT_BREAKER_DISARMED",
+      debit_account: "OPERATING_RESERVE",
+      credit_account: "EMERGENCY_FREEZE",
+      amount_usdc: 0.0,
+      document_ref: `DISARM:${companyId}:${adminEmail}:CLEARANCE_VERIFIED`,
+    });
+
+    return {
+      companyId,
+      circuitBreakerActive: false,
+      status: "NORMAL_OPERATIONS_RESTORED",
+    };
   }
 
 
@@ -1087,15 +1767,40 @@ export class ToolRegistry {
    */
   public async executeTool(
     name: string,
-    args: Record<string, any>
+    args: Record<string, any>,
+    companyId?: string
   ): Promise<ToolExecutionResult> {
+    const safeArgs = args && typeof args === "object" ? args : {};
+    const explicitCompanyId =
+      typeof companyId === "string" && companyId.trim() ? companyId.trim() : undefined;
+    const argCompanyId =
+      typeof safeArgs.companyId === "string" && safeArgs.companyId.trim()
+        ? safeArgs.companyId.trim()
+        : undefined;
+
+    if (explicitCompanyId && argCompanyId && argCompanyId !== explicitCompanyId) {
+      return {
+        success: false,
+        error: "TENANT_MISMATCH: Explicit tenant context cannot be overridden by tool arguments.",
+      };
+    }
+
+    const scopedCompanyId = explicitCompanyId || argCompanyId;
+    if (!NON_TENANT_TOOLS.has(name) && !scopedCompanyId) {
+      return {
+        success: false,
+        error: "TENANT_CONTEXT_REQUIRED: companyId is required for this tool.",
+      };
+    }
+
     try {
       switch (name) {
         case "query_vector_memory": {
           const results = await this.vectorMemory.queryRelevantMemory(
-            args.query,
-            args.collections,
-            args.topK || 4
+            safeArgs.query,
+            safeArgs.collections,
+            safeArgs.topK || 4,
+            scopedCompanyId!
           );
           return {
             success: true,
@@ -1109,12 +1814,13 @@ export class ToolRegistry {
         }
 
         case "read_dynamic_records": {
-          const horizonSeconds = (args.horizonDays || 7) * 86400;
+          await this.assertAccountBelongsToCompany(safeArgs.accountId, scopedCompanyId!);
+          const horizonSeconds = (safeArgs.horizonDays || 7) * 86400;
           const sti = await this.dynamicRecords.calculateSafeToInvest(
-            args.accountId,
+            safeArgs.accountId,
             horizonSeconds
           );
-          const liabilities = await this.dynamicRecords.getLiabilities(args.accountId);
+          const liabilities = await this.dynamicRecords.getLiabilities(safeArgs.accountId);
           return {
             success: true,
             data: {
@@ -1137,11 +1843,12 @@ export class ToolRegistry {
         case "verify_three_way_match": {
           const { invoiceId, poReference, claimedAmountUsdc, claimedPayoutAddress } = args;
 
-          // 1. Query ERP PO from Vector Memory
+          // 1. Query ERP PO from Vector Memory (strictly tenant-scoped)
           const poResults = await this.vectorMemory.queryRelevantMemory(
             `Purchase Order ${poReference}`,
             ["erp_pos"],
-            1
+            1,
+            scopedCompanyId
           );
 
           if (poResults.length === 0) {
@@ -1164,14 +1871,14 @@ export class ToolRegistry {
             };
           }
 
-          // 2. Check Payee Substitution against Vendor Master Registry (Rule 3)
+          // 2. Check Payee Substitution against Vendor Master Registry (Rule 3, strictly tenant-scoped)
           if (poVendorId) {
             const vendorRes = await DbClient.query(
-              `SELECT verified_payout_address FROM vendor_master_registry WHERE vendor_id = $1;`,
-              [poVendorId]
+              `SELECT verified_payout_address FROM vendor_master_registry WHERE vendor_id = $1 AND company_id = $2;`,
+              [poVendorId, scopedCompanyId!]
             );
 
-            if (vendorRes.rows.length > 0) {
+            if (vendorRes.rows.length > 0 && vendorRes.rows[0].verified_payout_address) {
               const verifiedAddr = vendorRes.rows[0].verified_payout_address.toLowerCase();
               if (claimedPayoutAddress.toLowerCase() !== verifiedAddr) {
                 return {
@@ -1186,7 +1893,8 @@ export class ToolRegistry {
           const grnResults = await this.vectorMemory.queryRelevantMemory(
             `Goods Receipt Note Delivery ${poReference}`,
             ["delivery_receipts", "goods_receipts"],
-            1
+            1,
+            scopedCompanyId
           );
 
           if (grnResults.length === 0) {
@@ -1211,22 +1919,15 @@ export class ToolRegistry {
 
         case "check_vendor_master": {
           const { vendorId, payoutAddress } = args;
-          const res = await DbClient.query(
-            `SELECT vendor_id, name, verified_payout_address, change_lock 
-             FROM vendor_master_registry 
-             WHERE vendor_id = $1;`,
-            [vendorId]
-          );
-
-          if (res.rows.length === 0) {
+          const vendor = await this.assertVendorBelongsToCompany(vendorId, scopedCompanyId!);
+          if (!vendor.verified_payout_address) {
             return {
               success: false,
-              error: `Vendor ${vendorId} not found in Vendor Master Registry.`,
+              error: `Vendor ${vendorId} does not have a verified EVM payout address in Vendor Master Registry.`,
             };
           }
 
-          const vendor = res.rows[0];
-          const match = vendor.verified_payout_address.toLowerCase() === payoutAddress.toLowerCase();
+          const match = vendor.verified_payout_address.toLowerCase() === String(payoutAddress || "").toLowerCase();
 
           return {
             success: match,
@@ -1242,6 +1943,7 @@ export class ToolRegistry {
         }
 
         case "recalculate_safe_to_invest": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
           const sti = await this.dynamicRecords.calculateSafeToInvest(
             args.accountId,
             args.timeHorizonSeconds
@@ -1258,6 +1960,28 @@ export class ToolRegistry {
         }
 
         case "evaluate_reason_bearing_intent": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
+          if (args.vendorId) {
+            await this.assertVendorBelongsToCompany(args.vendorId, scopedCompanyId!);
+          }
+          if (args.liabilityId) {
+            await this.assertLiabilityBelongsToCompany(args.liabilityId, scopedCompanyId!);
+          }
+          if (args.recipientAddress) {
+            const tenantVendor = await VendorMasterRepo.getVendorByAddress(args.recipientAddress, scopedCompanyId!);
+            if (!tenantVendor) {
+              const reason = `PAYEE SUBSTITUTION DETECTED (Rule 3): Destination address ${args.recipientAddress} is not present in verified Vendor Master Registry for tenant '${scopedCompanyId}'.`;
+              return {
+                success: false,
+                data: {
+                  decision: "DENY",
+                  reason,
+                  violations: [reason],
+                },
+                error: reason,
+              };
+            }
+          }
           if (!this.complianceAgent) {
             const { PolicyComplianceLlmAgent } = await import("../agents/policyComplianceLlmAgent.js");
             this.complianceAgent = new PolicyComplianceLlmAgent({ toolRegistry: this });
@@ -1278,7 +2002,9 @@ export class ToolRegistry {
         }
 
         case "plan_waterfall_allocation": {
-          const candidatePlan = await this.accountIntelligence.getWaterfallCandidateAccounts(
+          await this.assertBalanceOverridesBelongToCompany(args.balanceOverrides, scopedCompanyId!);
+          const candidatePlan = await this.planTenantWaterfallAllocation(
+            scopedCompanyId!,
             args.requiredAmountUsdc,
             args.balanceOverrides
           );
@@ -1291,6 +2017,7 @@ export class ToolRegistry {
 
         case "sweep_excess_liquidity": {
           const { accountId, amountUsdc, clearanceCode } = args;
+          const accountRecord = await this.assertAccountBelongsToCompany(accountId, scopedCompanyId!);
           if (!clearanceCode || typeof clearanceCode !== "string") {
             return {
               success: false,
@@ -1302,6 +2029,7 @@ export class ToolRegistry {
           if (!isMockTest) {
             const validation = await ClearanceCodeRepo.validateCode({
               code: clearanceCode,
+              companyId: scopedCompanyId!,
               accountId,
               actionType: "SWEEP_EXCESS_LIQUIDITY",
               amountUsdc,
@@ -1312,7 +2040,7 @@ export class ToolRegistry {
                 error: `GOVERNANCE_VIOLATION: Invalid or consumed compliance clearanceCode ('${clearanceCode}'): ${validation.reason}`,
               };
             }
-            await ClearanceCodeRepo.consumeCode(clearanceCode);
+            await ClearanceCodeRepo.consumeCode(clearanceCode, scopedCompanyId!);
           } else if (!clearanceCode.startsWith("CLEAR-")) {
             return {
               success: false,
@@ -1322,14 +2050,6 @@ export class ToolRegistry {
           const rawAmount = this.dynamicRecords.parseUsdcToRaw(amountUsdc);
           const numAmount = typeof amountUsdc === "number" ? amountUsdc : parseFloat(amountUsdc);
 
-          // Real Account Wallet Lookup from TreasuryAccountsRepo
-          const accountRecord = await TreasuryAccountsRepo.getAccountById(accountId);
-          if (!accountRecord) {
-            return {
-              success: false,
-              error: `ACCOUNT_NOT_FOUND: Treasury account '${accountId}' not found in registry.`,
-            };
-          }
           const accountWallet = accountRecord.wallet_address as `0x${string}`;
           const vaultAddress = this.vaultService.getAddress();
 
@@ -1344,28 +2064,39 @@ export class ToolRegistry {
 
           // Independent Ledger Witnessing: Double-Entry Voucher in Sequential Hash Chain
           const docRef = `SWEEP_${accountId}_${Date.now()}`;
-          const journalEntry = await this.witnessService.recordJournalVoucher({
+          const { debitAccount, creditAccount } = this.witnessService.getDoubleEntryAccounts(
+            "AUTONOMOUS_SWEEP",
             accountId,
-            actionType: "AUTONOMOUS_SWEEP",
-            amountUsdc: numAmount,
-            documentRef: docRef,
-            category: "YIELD_SWEEP",
+            undefined,
+            "YIELD_SWEEP"
+          );
+          const journalEntry = await MasterJournalRepo.appendEntry({
+            account_id: accountId,
+            company_id: scopedCompanyId!,
+            action_type: "AUTONOMOUS_SWEEP",
+            debit_account: debitAccount,
+            credit_account: creditAccount,
+            amount_usdc: numAmount,
+            document_ref: docRef,
           });
 
           // Immutable Account-Level Audit Logging
-          await this.witnessService.recordAccountAuditLog({
-            accountId,
-            actionType: "AUTONOMOUS_SWEEP",
-            amountUsdc: numAmount,
-            isAutonomous: true,
-            txHash,
-            counterpartyAddress: vaultAddress,
+          await AuditLogRepo.appendAuditLog({
+            account_id: accountId,
+            company_id: scopedCompanyId!,
+            action_type: "AUTONOMOUS_SWEEP",
+            amount_usdc: numAmount,
+            is_autonomous: true,
+            tx_hash: txHash,
+            counterparty_address: vaultAddress,
             reason: `Autonomous surplus sweep of ${numAmount} USDC to USYC Yield Vault (Clearance: ${clearanceCode})`,
-            postStateSnapshot: {
+            pre_state_snapshot: {},
+            post_state_snapshot: {
               sweptUsdc: numAmount,
               clearanceCode,
               journalHash: journalEntry.current_hash,
             },
+            actor_agent: this.witnessService.persona,
           });
 
           // Dynamic Record Recalculation after sweep
@@ -1389,17 +2120,10 @@ export class ToolRegistry {
 
         case "recall_invested_liquidity": {
           const { accountId, amountUsdc, reason } = args;
+          const accountRecord = await this.assertAccountBelongsToCompany(accountId, scopedCompanyId!);
           const rawAmount = this.dynamicRecords.parseUsdcToRaw(amountUsdc);
           const numAmount = typeof amountUsdc === "number" ? amountUsdc : parseFloat(amountUsdc);
 
-          // Real Account Wallet Lookup from TreasuryAccountsRepo
-          const accountRecord = await TreasuryAccountsRepo.getAccountById(accountId);
-          if (!accountRecord) {
-            return {
-              success: false,
-              error: `ACCOUNT_NOT_FOUND: Treasury account '${accountId}' not found in registry.`,
-            };
-          }
           const accountWallet = accountRecord.wallet_address as `0x${string}`;
           const vaultAddress = this.vaultService.getAddress();
 
@@ -1414,27 +2138,38 @@ export class ToolRegistry {
 
           // Independent Ledger Witnessing: Double-Entry Voucher in Sequential Hash Chain
           const docRef = `RECALL_${accountId}_${Date.now()}`;
-          const journalEntry = await this.witnessService.recordJournalVoucher({
+          const { debitAccount, creditAccount } = this.witnessService.getDoubleEntryAccounts(
+            "AUTONOMOUS_RECALL",
             accountId,
-            actionType: "AUTONOMOUS_RECALL",
-            amountUsdc: numAmount,
-            documentRef: docRef,
-            category: "YIELD_RECALL",
+            undefined,
+            "YIELD_RECALL"
+          );
+          const journalEntry = await MasterJournalRepo.appendEntry({
+            account_id: accountId,
+            company_id: scopedCompanyId!,
+            action_type: "AUTONOMOUS_RECALL",
+            debit_account: debitAccount,
+            credit_account: creditAccount,
+            amount_usdc: numAmount,
+            document_ref: docRef,
           });
 
           // Immutable Account-Level Audit Logging
-          await this.witnessService.recordAccountAuditLog({
-            accountId,
-            actionType: "AUTONOMOUS_RECALL",
-            amountUsdc: numAmount,
-            isAutonomous: true,
-            txHash,
-            counterpartyAddress: vaultAddress,
+          await AuditLogRepo.appendAuditLog({
+            account_id: accountId,
+            company_id: scopedCompanyId!,
+            action_type: "AUTONOMOUS_RECALL",
+            amount_usdc: numAmount,
+            is_autonomous: true,
+            tx_hash: txHash,
+            counterparty_address: vaultAddress,
             reason: reason || `Autonomous liquidity recall of ${numAmount} USDC from USYC Yield Vault to account ${accountId}`,
-            postStateSnapshot: {
+            pre_state_snapshot: {},
+            post_state_snapshot: {
               recalledUsdc: numAmount,
               journalHash: journalEntry.current_hash,
             },
+            actor_agent: this.witnessService.persona,
           });
 
           // Dynamic Record Recalculation after recall
@@ -1459,6 +2194,16 @@ export class ToolRegistry {
 
         case "execute_disbursal": {
           const { accountId, liabilityId, amountUsdc, recipientAddress, invoiceId = "INV-DEFAULT" } = args;
+          await this.assertAccountBelongsToCompany(accountId, scopedCompanyId!);
+          if (liabilityId) {
+            await this.assertLiabilityBelongsToCompany(liabilityId, scopedCompanyId!);
+          }
+          if (args.vendorId) {
+            await this.assertVendorBelongsToCompany(args.vendorId, scopedCompanyId!);
+          }
+          if (args.clearanceCode) {
+            await this.assertClearanceCodeBelongsToCompany(args.clearanceCode, scopedCompanyId!);
+          }
           const rawAmount = this.dynamicRecords.parseUsdcToRaw(amountUsdc);
 
           // Compute deterministic Keccak-256 idempotency key per DisbursalVault.sol:
@@ -1488,10 +2233,12 @@ export class ToolRegistry {
           }
 
           const parsedAmount = typeof amountUsdc === "number" ? amountUsdc : parseFloat(amountUsdc);
+          const accountBalances = await this.buildTenantAccountBalances(scopedCompanyId!);
           const router = new UniversalPaymentRouter();
           const routerResult = await router.routeAndExecute({
             intent: {
               intentId: `DISB_${liabilityId || Date.now()}`,
+              companyId: scopedCompanyId!,
               primaryAccountId: accountId,
               vendorId: args.vendorId,
               vendorName: args.vendorName || args.vendorId,
@@ -1502,7 +2249,9 @@ export class ToolRegistry {
               poReference: args.poReference,
               deliveryProofHash: args.deliveryProofHash,
             },
+            accountBalances,
             overrideRail: "DISBURSAL_VAULT",
+            clearanceCode: args.clearanceCode,
           });
 
           this.executedIdempotencyKeys.add(idempotencyKey);
@@ -1530,10 +2279,23 @@ export class ToolRegistry {
         }
 
         case "route_universal_payment": {
+          await this.assertAccountBelongsToCompany(args.primaryAccountId, scopedCompanyId!);
+          await this.assertVendorBelongsToCompany(args.vendorId, scopedCompanyId!);
+          if (args.liabilityId) {
+            await this.assertLiabilityBelongsToCompany(args.liabilityId, scopedCompanyId!);
+          }
+          if (args.sprsRequestId) {
+            await this.assertSprsBelongsToCompany(args.sprsRequestId, scopedCompanyId!);
+          }
+          if (args.clearanceCode) {
+            await this.assertClearanceCodeBelongsToCompany(args.clearanceCode, scopedCompanyId!);
+          }
+          const accountBalances = await this.buildTenantAccountBalances(scopedCompanyId!);
           const router = new UniversalPaymentRouter();
           const parsedAmount = typeof args.amountUsdc === "number" ? args.amountUsdc : parseFloat(args.amountUsdc);
           const intent = {
             intentId: args.intentId || `DISB_TOOL_${Date.now()}`,
+            companyId: scopedCompanyId!,
             primaryAccountId: args.primaryAccountId,
             vendorId: args.vendorId,
             vendorName: args.vendorName || "Authorized Vendor",
@@ -1546,11 +2308,15 @@ export class ToolRegistry {
             deliveryProofHash: args.deliveryProofHash,
             requireThreeWayMatch: args.requireThreeWayMatch,
             beneficiaryBank: args.beneficiaryBank,
+            sprsRequestId: args.sprsRequestId,
           };
           const res = await router.routeAndExecute({
             intent,
+            accountBalances,
             overrideRail: args.rail,
             adminSignature: args.adminSignature,
+            clearanceCode: args.clearanceCode,
+            sprsRequestId: args.sprsRequestId,
           });
           return {
             success: res.success,
@@ -1561,12 +2327,17 @@ export class ToolRegistry {
 
         case "post_document_linked_gl": {
           const { accountId, documentRef, debitAccount, creditAccount, amountUsdc, txHash } = args;
+          await this.assertAccountBelongsToCompany(accountId, scopedCompanyId!);
+          if (args.vendorId && args.vendorId !== "SYSTEM_GL") {
+            await this.assertVendorBelongsToCompany(args.vendorId, scopedCompanyId!);
+          }
 
           const numAmount = typeof amountUsdc === "number" ? amountUsdc : parseFloat(amountUsdc);
 
           // Append to master system journal using canonical SHA-256 hash chaining (Rule 1 & Rule 4)
           const entry = await MasterJournalRepo.appendEntry({
             account_id: accountId,
+            company_id: scopedCompanyId!,
             action_type: "DISBURSAL_SETTLEMENT",
             debit_account: debitAccount,
             credit_account: creditAccount,
@@ -1578,12 +2349,14 @@ export class ToolRegistry {
           const syncId = `sync_gl_${entry.sequence_id}`;
           const syncCheckpoint = await ErpSyncRepo.upsertSyncState({
             sync_id: syncId,
+            company_id: scopedCompanyId!,
             system_type: "ERPNEXT",
             account_id: accountId,
             entity_type: "PAYMENT_ENTRY",
             last_sync_timestamp: new Date(),
             last_synced_document_id: documentRef,
             sync_checkpoint_data: {
+              companyId: scopedCompanyId!,
               journalSequence: entry.sequence_id,
               currentHash: entry.current_hash,
               previousHash: entry.previous_hash,
@@ -1594,6 +2367,10 @@ export class ToolRegistry {
             },
             status: "SYNCED",
           });
+          await DbClient.query(
+            `UPDATE erp_sync_state SET company_id = $1 WHERE sync_id = $2;`,
+            [scopedCompanyId!, syncId]
+          ).catch(() => {});
 
           let erpSyncRes: any = null;
           try {
@@ -1665,11 +2442,17 @@ export class ToolRegistry {
 
         case "request_human_approval": {
           const { accountId, actionType, amountUsdc, reason, payload } = args;
+          await this.assertAccountBelongsToCompany(accountId, scopedCompanyId!);
           const reqId = `SPRS_${Date.now()}`;
+          const enrichedPayload = {
+            ...(payload && typeof payload === "object" ? payload : {}),
+            companyId: scopedCompanyId!,
+            accountId,
+          };
           await DbClient.query(
-            `INSERT INTO permission_requests (request_id, action_type, reason, amount_usdc, status, payload)
-             VALUES ($1, $2, $3, $4, 'PENDING', $5);`,
-            [reqId, actionType, reason, amountUsdc, JSON.stringify(payload)]
+            `INSERT INTO permission_requests (request_id, company_id, action_type, reason, amount_usdc, status, payload)
+             VALUES ($1, $2, $3, $4, $5, 'PENDING', $6);`,
+            [reqId, scopedCompanyId!, actionType, reason, amountUsdc, JSON.stringify(enrichedPayload)]
           );
 
           return {
@@ -1699,6 +2482,22 @@ export class ToolRegistry {
         }
 
         case "provision_arc_wallets": {
+          for (const cc of args.costCenters || []) {
+            const accId = cc?.accountId || cc?.id;
+            if (accId) {
+              const existing = await TreasuryAccountsRepo.getAccountById(accId);
+              if (existing && existing.company_id !== scopedCompanyId!) {
+                throw new TenantAccessError(
+                  `TENANT_ACCESS_DENIED: Account '${accId}' belongs to another tenant.`
+                );
+              }
+            }
+          }
+          for (const sup of args.suppliers || []) {
+            if (sup?.supplierId) {
+              await this.assertVendorNoCrossTenantConflict(sup.supplierId, scopedCompanyId!);
+            }
+          }
           const res = await this.onboardingService.provisionAccountsAndLedger({
             profile: {
               companyName: args.companyName,
@@ -1733,6 +2532,7 @@ export class ToolRegistry {
         }
 
         case "verify_initial_funding": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
           const res = await this.onboardingService.verifyInitialFunding(args.accountId, args.minDepositUsdc ?? 1.0);
           return {
             success: true,
@@ -1743,7 +2543,7 @@ export class ToolRegistry {
         case "ingest_enterprise_documents": {
           const docs = args.documents || [];
           for (const doc of docs) {
-            await this.vectorMemory.ingestDocument(doc);
+            await this.vectorMemory.ingestDocument(doc, scopedCompanyId!);
           }
           return {
             success: true,
@@ -1752,8 +2552,12 @@ export class ToolRegistry {
         }
 
         case "register_vendor": {
+          if (args.vendorId) {
+            await this.assertVendorNoCrossTenantConflict(args.vendorId, scopedCompanyId!);
+          }
           const vendor = await VendorLifecycleService.registerVendor({
             vendorId: args.vendorId,
+            companyId: scopedCompanyId!,
             name: args.name,
             verifiedPayoutAddress: args.verifiedPayoutAddress,
             paymentEndpointUrl: args.paymentEndpointUrl,
@@ -1769,8 +2573,13 @@ export class ToolRegistry {
         }
 
         case "update_vendor": {
+          await this.assertVendorBelongsToCompany(args.vendorId, scopedCompanyId!);
+          if (args.sprsRequestId) {
+            await this.assertSprsBelongsToCompany(args.sprsRequestId, scopedCompanyId!);
+          }
           const result = await VendorLifecycleService.proposeOrUpdateVendor({
             vendorId: args.vendorId,
+            companyId: scopedCompanyId!,
             name: args.name,
             newPayoutAddress: args.newPayoutAddress,
             newPaymentEndpointUrl: args.newPaymentEndpointUrl,
@@ -1788,8 +2597,13 @@ export class ToolRegistry {
         }
 
         case "remove_vendor": {
+          await this.assertVendorBelongsToCompany(args.vendorId, scopedCompanyId!);
+          if (args.sprsRequestId) {
+            await this.assertSprsBelongsToCompany(args.sprsRequestId, scopedCompanyId!);
+          }
           const result = await VendorLifecycleService.removeVendor({
             vendorId: args.vendorId,
+            companyId: scopedCompanyId!,
             reason: args.reason,
             proposedBy: args.proposedBy,
             sprsRequestId: args.sprsRequestId,
@@ -1803,6 +2617,21 @@ export class ToolRegistry {
         }
 
         case "add_account_liability": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
+          const isFiatVendor =
+            args.preferredPaymentRail === "FIAT_PAYOUT" ||
+            Boolean(args.bankDetails) ||
+            (Boolean(args.payoutAddress) && !String(args.payoutAddress).startsWith("0x"));
+          const existingVendor = await this.assertVendorNoCrossTenantConflict(args.vendorId, scopedCompanyId!);
+          if (!existingVendor && !isFiatVendor) {
+            throw new TenantAccessError(
+              `TENANT_ACCESS_DENIED: Vendor '${args.vendorId}' does not exist or does not belong to tenant '${scopedCompanyId}'.`
+            );
+          }
+          if (args.sprsRequestId) {
+            await this.assertSprsBelongsToCompany(args.sprsRequestId, scopedCompanyId!);
+          }
+
           if (
             args.proposedBy === "LiabilityRadarAgent" ||
             args.autoStage ||
@@ -1811,7 +2640,7 @@ export class ToolRegistry {
           ) {
             const isFiat = args.preferredPaymentRail === "FIAT_PAYOUT" || Boolean(args.bankDetails) || (Boolean(args.payoutAddress) && !args.payoutAddress.startsWith("0x"));
             const created = await LiabilityRepo.createLiability({
-              company_id: args.companyId || "default_org",
+              company_id: scopedCompanyId!,
               account_id: args.accountId,
               vendor_id: args.vendorId,
               title: args.title,
@@ -1840,7 +2669,7 @@ export class ToolRegistry {
 
           const result = await RecurringLiabilityService.addRecurringLiability({
             spec: {
-              companyId: args.companyId,
+              companyId: scopedCompanyId!,
               accountId: args.accountId,
               vendorId: args.vendorId,
               title: args.title,
@@ -1868,9 +2697,16 @@ export class ToolRegistry {
         }
 
         case "edit_account_liability": {
+          await this.assertLiabilityBelongsToCompany(args.liabilityId, scopedCompanyId!);
+          if (args.accountId) {
+            await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
+          }
+          if (args.sprsRequestId) {
+            await this.assertSprsBelongsToCompany(args.sprsRequestId, scopedCompanyId!);
+          }
+
           if (args.liabilityId && (args.proposedBy === "LiabilityRadarAgent" || args.autoStage)) {
-            const companyId = args.companyId || "default_org";
-            const updated = await LiabilityRepo.updateLiability(args.liabilityId, companyId, {
+            const updated = await LiabilityRepo.updateLiability(args.liabilityId, scopedCompanyId!, {
               title: args.title,
               amount_usdc: args.amountUsdc ? parseFloat(args.amountUsdc) : undefined,
               due_date: args.dueDate ? new Date(args.dueDate) : undefined,
@@ -1892,6 +2728,7 @@ export class ToolRegistry {
           const result = await RecurringLiabilityService.editRecurringLiability({
             liabilityId: args.liabilityId,
             updates: {
+              companyId: scopedCompanyId!,
               title: args.title,
               amountUsdc: args.amountUsdc,
               dueDate: args.dueDate ? new Date(args.dueDate) : undefined,
@@ -1911,6 +2748,10 @@ export class ToolRegistry {
         }
 
         case "remove_account_liability": {
+          await this.assertLiabilityBelongsToCompany(args.liabilityId, scopedCompanyId!);
+          if (args.sprsRequestId) {
+            await this.assertSprsBelongsToCompany(args.sprsRequestId, scopedCompanyId!);
+          }
           const result = await RecurringLiabilityService.removeRecurringLiability({
             liabilityId: args.liabilityId,
             proposedBy: args.proposedBy,
@@ -1926,8 +2767,12 @@ export class ToolRegistry {
         }
 
         case "scan_predictive_liabilities": {
+          if (args.accountId) {
+            await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
+          }
           const upcoming = await this.predictiveRefunder.scanUpcomingLiabilities({
             accountId: args.accountId,
+            companyId: scopedCompanyId!,
             baseLeadTimeSeconds: args.leadTimeSeconds,
           });
           const assessment = args.accountId
@@ -1947,6 +2792,13 @@ export class ToolRegistry {
         }
 
         case "execute_predictive_recall": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
+          if (args.sprsRequestId) {
+            await this.assertSprsBelongsToCompany(args.sprsRequestId, scopedCompanyId!);
+          }
+          if (args.clearanceCode) {
+            await this.assertClearanceCodeBelongsToCompany(args.clearanceCode, scopedCompanyId!);
+          }
           const shortfallRaw = this.dynamicRecords.parseUsdcToRaw(args.shortfallUsdc);
           const result = await this.predictiveRefunder.executePredictiveRecall({
             accountId: args.accountId,
@@ -1963,7 +2815,11 @@ export class ToolRegistry {
         }
 
         case "get_unified_asset_distribution": {
-          const distribution = await this.assetAggregator.aggregateCompanyAssets(args.balanceOverrides);
+          await this.assertBalanceOverridesBelongToCompany(args.balanceOverrides, scopedCompanyId!);
+          const distribution = await this.assetAggregator.aggregateCompanyAssets(
+            args.balanceOverrides,
+            scopedCompanyId!
+          );
           return {
             success: true,
             data: distribution,
@@ -1971,6 +2827,31 @@ export class ToolRegistry {
         }
 
         case "qualify_disbursal_route": {
+          await this.assertVendorBelongsToCompany(args.vendorId, scopedCompanyId!);
+          if (args.preferredAccountId) {
+            await this.assertAccountBelongsToCompany(args.preferredAccountId, scopedCompanyId!);
+          }
+          if (args.liabilityId) {
+            await this.assertLiabilityBelongsToCompany(args.liabilityId, scopedCompanyId!);
+          }
+          await this.assertBalanceOverridesBelongToCompany(args.balanceOverrides, scopedCompanyId!);
+
+          let effectiveOverrides = args.balanceOverrides;
+          if (!effectiveOverrides || Object.keys(effectiveOverrides).length === 0) {
+            const tenantAccounts = await TreasuryAccountsRepo.getAccountsByCompany(scopedCompanyId!);
+            const activeTenantAccounts = tenantAccounts.filter((a) => a.is_active);
+            if (activeTenantAccounts.length === 0) {
+              return {
+                success: false,
+                error: `NO_ACTIVE_ACCOUNTS: No active treasury accounts found for tenant '${scopedCompanyId}'.`,
+              };
+            }
+            effectiveOverrides = {};
+            for (const acc of activeTenantAccounts) {
+              effectiveOverrides[acc.account_id] = {};
+            }
+          }
+
           const qualification = await this.disbursalRouter.qualifyDisbursalRoute({
             invoiceId: args.invoiceId,
             liabilityId: args.liabilityId,
@@ -1980,7 +2861,7 @@ export class ToolRegistry {
             category: args.category,
             declaredReason: args.declaredReason,
             preferredAccountId: args.preferredAccountId,
-            balanceOverrides: args.balanceOverrides,
+            balanceOverrides: effectiveOverrides,
           });
           return {
             success: qualification.isQualified,
@@ -1990,8 +2871,35 @@ export class ToolRegistry {
         }
 
         case "execute_disbursal_route": {
+          const qual = args.qualification;
+          if (!qual || typeof qual !== "object") {
+            return {
+              success: false,
+              error: "INVALID_QUALIFICATION: qualification object is required.",
+            };
+          }
+          if (qual.primaryAccountId) {
+            await this.assertAccountBelongsToCompany(qual.primaryAccountId, scopedCompanyId!);
+          }
+          if (Array.isArray(qual.allocations)) {
+            for (const alloc of qual.allocations) {
+              if (alloc?.accountId) {
+                await this.assertAccountBelongsToCompany(alloc.accountId, scopedCompanyId!);
+              }
+            }
+          }
+          if (qual.vendorId) {
+            await this.assertVendorBelongsToCompany(qual.vendorId, scopedCompanyId!);
+          }
+          if (qual.liabilityId) {
+            await this.assertLiabilityBelongsToCompany(qual.liabilityId, scopedCompanyId!);
+          }
+          if (args.clearanceCode) {
+            await this.assertClearanceCodeBelongsToCompany(args.clearanceCode, scopedCompanyId!);
+          }
+
           const result = await this.disbursalRouter.executeDisbursalRoute({
-            qualification: args.qualification,
+            qualification: qual,
             adminSignature: args.adminSignature,
             clearanceCode: args.clearanceCode,
           });
@@ -2003,6 +2911,16 @@ export class ToolRegistry {
         }
 
         case "authorize_transaction_intent": {
+          await this.assertSprsBelongsToCompany(args.permissionRequestId, scopedCompanyId!);
+          if (args.executionPayload?.accountId) {
+            await this.assertAccountBelongsToCompany(args.executionPayload.accountId, scopedCompanyId!);
+          }
+          if (args.executionPayload?.qualification?.primaryAccountId) {
+            await this.assertAccountBelongsToCompany(
+              args.executionPayload.qualification.primaryAccountId,
+              scopedCompanyId!
+            );
+          }
           const result = await AuthorizationGate.authorizeTransactionIntent({
             permissionRequestId: args.permissionRequestId,
             adminSignature: args.adminSignature,
@@ -2016,12 +2934,11 @@ export class ToolRegistry {
         }
 
         case "get_unified_operational_state": {
-          const state = await this.unifiedOperationalState.getUnifiedOperationalState({
-            accountId: args.accountId,
-            horizonDays: args.horizonDays,
-            includeAuditHistoryLimit: args.includeAuditHistoryLimit,
-            balanceOverrides: args.balanceOverrides,
-          });
+          if (args.accountId) {
+            await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
+          }
+          await this.assertBalanceOverridesBelongToCompany(args.balanceOverrides, scopedCompanyId!);
+          const state = await this.getTenantOperationalState(scopedCompanyId!, args);
           return {
             success: true,
             data: state,
@@ -2029,6 +2946,7 @@ export class ToolRegistry {
         }
 
         case "get_account_intelligence": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
           const intel = await this.accountIntelligence.getAccountIntelligence(args.accountId);
           return {
             success: true,
@@ -2045,27 +2963,17 @@ export class ToolRegistry {
             };
           }
 
+          const sourceAcc = await this.assertAccountBelongsToCompany(sourceAccountId, scopedCompanyId!);
+          const targetAcc = await this.assertAccountBelongsToCompany(targetAccountId, scopedCompanyId!);
+          if (permissionRequestId) {
+            await this.assertSprsBelongsToCompany(permissionRequestId, scopedCompanyId!);
+          }
+
           const parsedAmount = typeof amountUsdc === "number" ? amountUsdc : parseFloat(amountUsdc);
           if (isNaN(parsedAmount) || parsedAmount <= 0) {
             return {
               success: false,
               error: `TRANSFER_INVALID: Amount must be a positive number, got '${amountUsdc}'.`,
-            };
-          }
-
-          const sourceAcc = await TreasuryAccountsRepo.getAccountById(sourceAccountId);
-          if (!sourceAcc) {
-            return {
-              success: false,
-              error: `TRANSFER_ERROR: Source account '${sourceAccountId}' not found.`,
-            };
-          }
-
-          const targetAcc = await TreasuryAccountsRepo.getAccountById(targetAccountId);
-          if (!targetAcc) {
-            return {
-              success: false,
-              error: `TRANSFER_ERROR: Target account '${targetAccountId}' not found.`,
             };
           }
 
@@ -2090,6 +2998,7 @@ export class ToolRegistry {
 
           const debitLog = await AuditLogRepo.appendAuditLog({
             account_id: sourceAccountId,
+            company_id: scopedCompanyId!,
             action_type: "INTERNAL_TRANSFER_DEBIT",
             amount_usdc: parsedAmount,
             is_autonomous: true,
@@ -2104,6 +3013,7 @@ export class ToolRegistry {
 
           await AuditLogRepo.appendAuditLog({
             account_id: targetAccountId,
+            company_id: scopedCompanyId!,
             action_type: "INTERNAL_TRANSFER_CREDIT",
             amount_usdc: parsedAmount,
             is_autonomous: true,
@@ -2136,6 +3046,10 @@ export class ToolRegistry {
 
         case "convert_crypto_to_fiat_payout": {
           const { sourceAccountId, amountUsdc, beneficiaryBank, invoiceReference, vendorId, vendorName, adminSignature } = args;
+          await this.assertAccountBelongsToCompany(sourceAccountId, scopedCompanyId!);
+          if (vendorId) {
+            await this.assertVendorBelongsToCompany(vendorId, scopedCompanyId!);
+          }
           const parsedAmount = typeof amountUsdc === "number" ? amountUsdc : parseFloat(amountUsdc);
           if (isNaN(parsedAmount) || parsedAmount <= 0) {
             return {
@@ -2151,21 +3065,18 @@ export class ToolRegistry {
             };
           }
 
-          const sourceAcc = await TreasuryAccountsRepo.getAccountById(sourceAccountId);
-          if (!sourceAcc) {
-            return {
-              success: false,
-              error: `FIAT_CONVERSION_ERROR: Source account '${sourceAccountId}' not found.`,
-            };
-          }
-
           const router = new UniversalPaymentRouter();
           const targetVendorId = vendorId || `vnd_fiat_${sourceAccountId}`;
+          if (!vendorId) {
+            await this.assertVendorNoCrossTenantConflict(targetVendorId, scopedCompanyId!);
+          }
           const targetVendorName = vendorName || beneficiaryBank.accountHolderName || `Fiat Vendor (${targetVendorId})`;
+          const accountBalances = await this.buildTenantAccountBalances(scopedCompanyId!);
 
           const disbursalResult = await router.routeAndExecute({
             intent: {
               intentId: `fiat_intent_${Date.now()}`,
+              companyId: scopedCompanyId!,
               vendorId: targetVendorId,
               vendorName: targetVendorName,
               amountUsdc: parsedAmount,
@@ -2184,6 +3095,7 @@ export class ToolRegistry {
               },
               invoiceId: invoiceReference || `INV_${Date.now()}`,
             },
+            accountBalances,
             adminSignature: adminSignature ? (adminSignature as `0x${string}`) : undefined,
             overrideRail: "FIAT_PAYOUT",
           });
@@ -2199,13 +3111,7 @@ export class ToolRegistry {
 
         case "get_yield_performance_metrics": {
           const { accountId, timeframe = "30D" } = args;
-          const account = await TreasuryAccountsRepo.getAccountById(accountId);
-          if (!account) {
-            return {
-              success: false,
-              error: `ACCOUNT_NOT_FOUND: Account '${accountId}' does not exist.`,
-            };
-          }
+          await this.assertAccountBelongsToCompany(accountId, scopedCompanyId!);
 
           let sinceMs = Date.now() - 30 * 86400 * 1000;
           if (timeframe === "7D") {
@@ -2255,7 +3161,7 @@ export class ToolRegistry {
         }
 
         case "audit_production_readiness": {
-          const report = await this.productionReadiness.auditProductionReadiness(args.companyId);
+          const report = await this.productionReadiness.auditProductionReadiness(scopedCompanyId!);
           return {
             success: true,
             data: report,
@@ -2270,10 +3176,15 @@ export class ToolRegistry {
               error: "Missing required parameters: adminEmail and reason are mandatory for production activation.",
             };
           }
+          if (args.accountId) {
+            await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
+          }
           const activation = await this.productionReadiness.activateProductionProfile({
             adminEmail,
             reason,
             vaultAddress: args.vaultAddress,
+            accountId: args.accountId,
+            companyId: scopedCompanyId!,
           });
           return {
             success: true,
@@ -2290,16 +3201,47 @@ export class ToolRegistry {
                 error: "Missing clearanceCode: Valid administrative clearance code required to disarm emergency circuit breaker.",
               };
             }
-            const resetResult = await this.productionReadiness.resetCircuitBreaker(adminEmail || "cfo@bizarc.io", clearanceCode);
+            const resetResult = await this.disarmTenantCircuitBreaker(
+              scopedCompanyId!,
+              adminEmail || "cfo@bizarc.io",
+              clearanceCode
+            );
             return {
               success: true,
               data: resetResult,
             };
           } else {
-            const tripResult = await this.productionReadiness.triggerEmergencyCircuitBreaker(reason || "Anomaly detected", adminEmail || "system@bizarc.io");
+            const reasonText = reason || "Anomaly detected";
+            const actor = adminEmail || "system@bizarc.io";
+            const triggeredAt = new Date();
+            await DbClient.query(
+              `INSERT INTO system_governance_state (
+                 id, circuit_breaker_active, emergency_reason, emergency_triggered_at, updated_at
+               ) VALUES ($1, TRUE, $2, $3, NOW())
+               ON CONFLICT (id) DO UPDATE SET
+                 circuit_breaker_active = TRUE,
+                 emergency_reason = EXCLUDED.emergency_reason,
+                 emergency_triggered_at = EXCLUDED.emergency_triggered_at,
+                 updated_at = NOW();`,
+              [scopedCompanyId!, reasonText, triggeredAt]
+            );
+            await MasterJournalRepo.appendEntry({
+              account_id: "SYSTEM_CIRCUIT_BREAKER",
+              company_id: scopedCompanyId!,
+              action_type: "EMERGENCY_SHUTDOWN_ENGAGED",
+              debit_account: "EMERGENCY_FREEZE",
+              credit_account: "OPERATING_RESERVE",
+              amount_usdc: 0.0,
+              document_ref: `EMERGENCY:${scopedCompanyId!}:${actor}:${reasonText}`,
+            });
             return {
               success: true,
-              data: tripResult,
+              data: {
+                companyId: scopedCompanyId!,
+                circuitBreakerActive: true,
+                emergencyReason: reasonText,
+                timestamp: triggeredAt.toISOString(),
+              },
             };
           }
         }
@@ -2314,7 +3256,8 @@ export class ToolRegistry {
           }
           const migration = await this.productionReadiness.replaceYieldVaultIntegration(
             newVaultAddress,
-            isAllowlisted !== false
+            isAllowlisted !== false,
+            scopedCompanyId!
           );
           return {
             success: true,
@@ -2338,6 +3281,7 @@ export class ToolRegistry {
         }
 
         case "execute_token_swap": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
           const res = await this.tokenSwapService.executeSwap({
             accountId: args.accountId,
             fromChain: args.fromChain,
@@ -2349,6 +3293,12 @@ export class ToolRegistry {
             maxSlippageLimit: args.maxSlippageLimit,
             declaredReason: args.declaredReason,
           });
+          if (res.success && res.swapId) {
+            await DbClient.query(
+              `UPDATE token_swap_records SET company_id = $1 WHERE swap_id = $2;`,
+              [scopedCompanyId!, res.swapId]
+            ).catch(() => {});
+          }
           return {
             success: res.success,
             data: res,
@@ -2357,12 +3307,19 @@ export class ToolRegistry {
         }
 
         case "create_fiat_onramp_session": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
           const res = await this.fiatFundingService.createFiatOnRampSession({
             accountId: args.accountId,
             amountUsdc: typeof args.amountUsdc === "number" ? args.amountUsdc : parseFloat(args.amountUsdc),
             userEmail: args.userEmail,
             chain: args.chain,
           });
+          if (res.sessionId) {
+            await DbClient.query(
+              `UPDATE fiat_deposit_sessions SET company_id = $1 WHERE session_id = $2;`,
+              [scopedCompanyId!, res.sessionId]
+            ).catch(() => {});
+          }
           return {
             success: true,
             data: res,
@@ -2370,6 +3327,7 @@ export class ToolRegistry {
         }
 
         case "get_fiat_wire_deposit_instructions": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
           const res = await this.fiatFundingService.getFiatWireInstructions({
             accountId: args.accountId,
             currency: args.currency,
@@ -2381,6 +3339,7 @@ export class ToolRegistry {
         }
 
         case "record_fiat_deposit": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
           const res = await this.fiatFundingService.recordFiatDeposit({
             accountId: args.accountId,
             amountUsdc: typeof args.amountUsdc === "number" ? args.amountUsdc : parseFloat(args.amountUsdc),
@@ -2395,8 +3354,12 @@ export class ToolRegistry {
         }
 
         case "configure_liability_payment_method": {
+          await this.assertVendorNoCrossTenantConflict(args.vendorId, scopedCompanyId!);
+          if (args.liabilityId) {
+            await this.assertLiabilityBelongsToCompany(args.liabilityId, scopedCompanyId!);
+          }
           const res = await this.liabilitySettingsService.configurePaymentMethod({
-            companyId: args.companyId,
+            companyId: scopedCompanyId!,
             vendorId: args.vendorId,
             liabilityId: args.liabilityId,
             preferredRail: args.preferredRail,
@@ -2412,8 +3375,12 @@ export class ToolRegistry {
         }
 
         case "get_liability_payment_method": {
+          await this.assertVendorBelongsToCompany(args.vendorId, scopedCompanyId!);
+          if (args.liabilityId) {
+            await this.assertLiabilityBelongsToCompany(args.liabilityId, scopedCompanyId!);
+          }
           const res = await this.liabilitySettingsService.getPaymentMethod({
-            companyId: args.companyId,
+            companyId: scopedCompanyId!,
             vendorId: args.vendorId,
             liabilityId: args.liabilityId,
           });
@@ -2424,8 +3391,16 @@ export class ToolRegistry {
         }
 
         case "execute_manual_disbursal": {
+          await this.assertAccountBelongsToCompany(args.sourceAccountId, scopedCompanyId!);
+          await this.assertVendorBelongsToCompany(args.vendorId, scopedCompanyId!);
+          if (args.sprsRequestId) {
+            await this.assertSprsBelongsToCompany(args.sprsRequestId, scopedCompanyId!);
+          }
+          if (args.clearanceCode) {
+            await this.assertClearanceCodeBelongsToCompany(args.clearanceCode, scopedCompanyId!);
+          }
           const res = await this.manualDisbursalService.executeManualDisbursal({
-            companyId: args.companyId,
+            companyId: scopedCompanyId!,
             sourceAccountId: args.sourceAccountId,
             vendorId: args.vendorId,
             vendorName: args.vendorName,
@@ -2439,6 +3414,7 @@ export class ToolRegistry {
             category: args.category,
             adminSignature: args.adminSignature,
             clearanceCode: args.clearanceCode,
+            sprsRequestId: args.sprsRequestId,
           });
           return {
             success: res.success,
@@ -2448,6 +3424,7 @@ export class ToolRegistry {
         }
 
         case "get_account_funding_options": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
           const res = await this.accountFundingService.getFundingOptions(args.accountId);
           return {
             success: true,
@@ -2456,6 +3433,7 @@ export class ToolRegistry {
         }
 
         case "fund_treasury_account": {
+          await this.assertAccountBelongsToCompany(args.accountId, scopedCompanyId!);
           const res = await this.accountFundingService.initiateFundingSession({
             accountId: args.accountId,
             method: args.method,
@@ -2464,6 +3442,12 @@ export class ToolRegistry {
             sourceChain: args.sourceChain,
             sourceToken: args.sourceToken,
           });
+          if (res.sessionId) {
+            await DbClient.query(
+              `UPDATE fiat_deposit_sessions SET company_id = $1 WHERE session_id = $2;`,
+              [scopedCompanyId!, res.sessionId]
+            ).catch(() => {});
+          }
           return {
             success: true,
             data: res,
@@ -2477,6 +3461,12 @@ export class ToolRegistry {
           };
       }
     } catch (err: any) {
+      if (err instanceof TenantAccessError) {
+        return {
+          success: false,
+          error: err.message,
+        };
+      }
       return {
         success: false,
         error: `Tool execution failed: ${err.message}`,

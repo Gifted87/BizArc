@@ -1,4 +1,13 @@
-import { keccak256, encodePacked, recoverTypedDataAddress, recoverMessageAddress, type Hex } from "viem";
+import {
+  keccak256,
+  encodePacked,
+  stringToHex,
+  getAddress,
+  recoverTypedDataAddress,
+  recoverMessageAddress,
+  verifyTypedData,
+  type Hex,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { DbClient } from "../database/dbClient.js";
 import type { PolicyComplianceLlmAgent, ComplianceEvaluationResult } from "../agents/policyComplianceLlmAgent.js";
@@ -32,9 +41,23 @@ export interface IntentAuthorizationMessage {
   actionType: string;
   accountId: string;
   amountUsdc: string;
-  nonce: bigint;
-  deadline: bigint;
+  nonce: bigint | string | number;
+  deadline: bigint | string | number;
   [key: string]: unknown;
+}
+
+export interface DisbursalApprovalTypedDataParams {
+  permissionRequestId: `0x${string}` | string;
+  vendor: `0x${string}`;
+  amount: bigint | string | number;
+  idempotencyKey: `0x${string}`;
+  nonce: bigint | string | number;
+  deadline: bigint | string | number;
+}
+
+export interface IntentAuthorizationTypedDataOptions {
+  disbursalApproval?: DisbursalApprovalTypedDataParams;
+  jsonSafe?: boolean;
 }
 
 export const DEFAULT_ADMIN_PRIVATE_KEY: `0x${string}` =
@@ -114,17 +137,134 @@ export class AuthorizationGate {
   }
 
   /**
-   * Generates standard EIP-712 Typed Data structure for Human Intent Authorization
+   * Converts any BigInt fields in an EIP-712 typed-data object to JSON-serializable primitives
+   * (domain.chainId -> number, uint256 message fields -> decimal strings).
+   */
+  public static toJsonSafeTypedData<T extends Record<string, any>>(typedData: T): T {
+    const convert = (val: any, key?: string): any => {
+      if (typeof val === "bigint") {
+        return key === "chainId" ? Number(val) : val.toString();
+      }
+      if (Array.isArray(val)) {
+        return val.map((item) => convert(item));
+      }
+      if (val && typeof val === "object") {
+        const out: Record<string, any> = {};
+        for (const [k, v] of Object.entries(val)) {
+          out[k] = convert(v, k);
+        }
+        return out;
+      }
+      return val;
+    };
+    return convert(typedData);
+  }
+
+  /**
+   * Normalizes JSON-deserialized EIP-712 typed-data payloads so viem's
+   * recoverTypedDataAddress / verifyTypedData handles both BigInt and stringified uint256 fields.
+   */
+  private static normalizeTypedDataForViem(typedData: any): {
+    domain: Record<string, any>;
+    types: Record<string, any>;
+    primaryType: string;
+    message: Record<string, any>;
+  } {
+    const domain = { ...(typedData.domain || {}) };
+    if (domain.chainId !== undefined && domain.chainId !== null) {
+      domain.chainId = Number(domain.chainId);
+    }
+
+    const primaryType: string = typedData.primaryType;
+    const types = typedData.types || {};
+    const message = { ...(typedData.message || {}) };
+
+    const primaryFields: Array<{ name: string; type: string }> = types[primaryType] || [];
+    for (const field of primaryFields) {
+      if (
+        (field.type.startsWith("uint") || field.type.startsWith("int")) &&
+        message[field.name] !== undefined &&
+        message[field.name] !== null &&
+        typeof message[field.name] !== "bigint"
+      ) {
+        message[field.name] = BigInt(message[field.name]);
+      }
+    }
+
+    return { domain, types, primaryType, message };
+  }
+
+  /**
+   * Generates the exact DisbursalApproval EIP-712 Typed Data matching contracts/DisbursalVault.sol:
+   *   EIP712("DisbursalVault", "1")
+   *   DisbursalApproval(bytes32 permissionRequestId,address vendor,uint256 amount,bytes32 idempotencyKey,uint256 nonce,uint256 deadline)
+   */
+  public static getDisbursalApprovalTypedData(
+    params: DisbursalApprovalTypedDataParams,
+    chainId = 5042002,
+    verifyingContract?: `0x${string}`,
+    options?: { jsonSafe?: boolean }
+  ) {
+    const permissionRequestIdHex: `0x${string}` = /^0x[0-9a-fA-F]{64}$/.test(params.permissionRequestId)
+      ? (params.permissionRequestId as `0x${string}`)
+      : keccak256(stringToHex(params.permissionRequestId));
+
+    const domain = {
+      name: "DisbursalVault",
+      version: "1",
+      chainId: Number(chainId),
+      verifyingContract:
+        verifyingContract ||
+        (process.env.DISBURSAL_VAULT_ADDRESS as `0x${string}`) ||
+        (process.env.BIZARC_DISBURSAL_VAULT_ADDRESS as `0x${string}`) ||
+        ("0x0000000000000000000000000000000000000000" as `0x${string}`),
+    };
+
+    const types = {
+      DisbursalApproval: [
+        { name: "permissionRequestId", type: "bytes32" },
+        { name: "vendor", type: "address" },
+        { name: "amount", type: "uint256" },
+        { name: "idempotencyKey", type: "bytes32" },
+        { name: "nonce", type: "uint256" },
+        { name: "deadline", type: "uint256" },
+      ],
+    };
+
+    const rawMessage = {
+      permissionRequestId: permissionRequestIdHex,
+      vendor: getAddress(params.vendor) as `0x${string}`,
+      amount: BigInt(params.amount),
+      idempotencyKey: params.idempotencyKey,
+      nonce: BigInt(params.nonce),
+      deadline: BigInt(params.deadline),
+    };
+
+    const payload = {
+      domain,
+      types,
+      primaryType: "DisbursalApproval" as const,
+      message: rawMessage,
+    };
+
+    return options?.jsonSafe ? this.toJsonSafeTypedData(payload) : payload;
+  }
+
+  /**
+   * Generates standard EIP-712 Typed Data structure for Human Intent Authorization.
+   * Optionally attaches the matching DisbursalVault `DisbursalApproval` typed-data payload
+   * when settling via DisbursalVault.sol.
    */
   public static getIntentAuthorizationTypedData(
     message: IntentAuthorizationMessage,
     chainId = 5042002,
-    verifyingContract?: `0x${string}`
+    verifyingContract?: `0x${string}`,
+    options?: IntentAuthorizationTypedDataOptions
   ) {
     const domain = {
       name: "BizArc Authorization Gate",
       version: "1",
-      chainId: BigInt(chainId),
+      chainId: Number(chainId),
       verifyingContract:
         verifyingContract ||
         (process.env.DISBURSAL_VAULT_ADDRESS as `0x${string}`) ||
@@ -142,12 +282,146 @@ export class AuthorizationGate {
       ],
     };
 
-    return {
+    const normalizedMessage = {
+      ...message,
+      nonce: BigInt(message.nonce ?? 0),
+      deadline: BigInt(message.deadline ?? Math.floor(Date.now() / 1000) + 86400),
+    };
+
+    const basePayload: {
+      domain: typeof domain;
+      types: typeof types;
+      primaryType: "ActionAuthorization";
+      message: typeof normalizedMessage;
+      disbursalApprovalTypedData?: ReturnType<typeof AuthorizationGate.getDisbursalApprovalTypedData>;
+    } = {
       domain,
       types,
       primaryType: "ActionAuthorization" as const,
-      message,
+      message: normalizedMessage,
     };
+
+    if (options?.disbursalApproval) {
+      basePayload.disbursalApprovalTypedData = this.getDisbursalApprovalTypedData(
+        options.disbursalApproval,
+        chainId,
+        verifyingContract,
+        { jsonSafe: options.jsonSafe }
+      );
+    }
+
+    return options?.jsonSafe ? this.toJsonSafeTypedData(basePayload) : basePayload;
+  }
+
+  /**
+   * Helper to generate a valid DisbursalVault EIP-712 DisbursalApproval signature
+   */
+  public static async createDisbursalApprovalSignature(params: DisbursalApprovalTypedDataParams & {
+    privateKey?: `0x${string}`;
+    chainId?: number;
+    verifyingContract?: `0x${string}`;
+  }): Promise<`0x${string}`> {
+    const pk = params.privateKey ||
+      (process.env.ADMIN_PRIVATE_KEY as `0x${string}`) ||
+      (process.env.TEST_ADMIN_PRIVATE_KEY as `0x${string}`) ||
+      (process.env.NODE_ENV === "test" && process.env.ENABLE_MOCKS === "true" ? DEFAULT_ADMIN_PRIVATE_KEY : undefined);
+
+    if (!pk) {
+      throw new Error("SECURITY_ERROR: No authorized admin private key provided or configured for DisbursalApproval signing.");
+    }
+
+    const account = privateKeyToAccount(pk);
+    const typedData = this.getDisbursalApprovalTypedData(
+      params,
+      params.chainId || 5042002,
+      params.verifyingContract
+    );
+
+    return account.signTypedData({
+      domain: typedData.domain,
+      types: typedData.types,
+      primaryType: typedData.primaryType,
+      message: typedData.message,
+    });
+  }
+
+  /**
+   * Verifies an EIP-712 signature (either ActionAuthorization or DisbursalApproval)
+   * against the authorized corporate officer allowlist using viem verifyTypedData / recoverTypedDataAddress.
+   */
+  public static async verifyIntentAuthorization(params: {
+    signature: `0x${string}`;
+    typedData?: any;
+    expectedSigner?: `0x${string}`;
+    fallbackParams?: {
+      permissionRequestId?: string;
+      actionType: string;
+      accountId: string;
+      amountUsdc: string;
+      nonce?: bigint;
+      deadline?: bigint;
+    };
+  }): Promise<{ isValid: boolean; signerAddress?: `0x${string}`; reason: string }> {
+    try {
+      if (params.typedData && params.expectedSigner) {
+        const normalized = this.normalizeTypedDataForViem(params.typedData);
+        const valid = await verifyTypedData({
+          address: getAddress(params.expectedSigner),
+          domain: normalized.domain,
+          types: normalized.types,
+          primaryType: normalized.primaryType,
+          message: normalized.message,
+          signature: params.signature,
+        });
+        const authorizedAdmins = this.getAuthorizedAdminAddresses();
+        const isAllowed = authorizedAdmins.some(
+          (a) => a.toLowerCase() === params.expectedSigner!.toLowerCase()
+        );
+        if (!valid || !isAllowed) {
+          return {
+            isValid: false,
+            signerAddress: params.expectedSigner,
+            reason: !valid
+              ? "EIP-712 signature verification failed for expected signer."
+              : `Signer ${params.expectedSigner} is not in authorized corporate officer registry.`,
+          };
+        }
+        return {
+          isValid: true,
+          signerAddress: getAddress(params.expectedSigner),
+          reason: `Valid EIP-712 ${normalized.primaryType} signature verified for ${params.expectedSigner}.`,
+        };
+      }
+
+      const recovered = await this.recoverSigner({
+        signature: params.signature,
+        typedData: params.typedData,
+        fallbackParams: params.fallbackParams,
+      });
+
+      const authorizedAdmins = this.getAuthorizedAdminAddresses();
+      const isAllowed = authorizedAdmins.some(
+        (a) => a.toLowerCase() === recovered.toLowerCase()
+      );
+      if (!isAllowed) {
+        return {
+          isValid: false,
+          signerAddress: recovered,
+          reason: `Recovered signer ${recovered} is not in authorized corporate officer registry (${authorizedAdmins.join(", ")}).`,
+        };
+      }
+
+      return {
+        isValid: true,
+        signerAddress: recovered,
+        reason: `Valid EIP-712 signature recovered for authorized officer ${recovered}.`,
+      };
+    } catch (err: any) {
+      return {
+        isValid: false,
+        reason: `EIP-712 verification error: ${err.message}`,
+      };
+    }
   }
 
   /**
@@ -211,11 +485,12 @@ export class AuthorizationGate {
     const { signature, typedData, fallbackParams } = params;
 
     if (typedData) {
+      const normalized = this.normalizeTypedDataForViem(typedData);
       return recoverTypedDataAddress({
-        domain: typedData.domain,
-        types: typedData.types,
-        primaryType: typedData.primaryType,
-        message: typedData.message,
+        domain: normalized.domain,
+        types: normalized.types,
+        primaryType: normalized.primaryType,
+        message: normalized.message,
         signature,
       });
     }

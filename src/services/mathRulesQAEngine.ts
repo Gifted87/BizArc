@@ -64,7 +64,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "NUMBER",
       defaultValue: 3,
       derivedParameterName: "minRunwayMonths",
-      formulaDescription: "M_runway: Target cash runway horizon in months",
+      formulaDescription: "Target liquid runway horizon in months",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num < 1 || num > 24) {
@@ -78,11 +78,11 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       questionId: "GM_MONTHLY_BURN",
       category: "GENERAL_MATH",
       questionText: "What is your estimated 30-day net operating cash burn in USDC?",
-      helpText: "Sum of monthly payroll, SaaS subscriptions, cloud infra, and rent obligations.",
+      helpText: "Total recurring monthly business expenses such as contractors, software, hosting, rent, or salaries.",
       responseType: "NUMBER",
       defaultValue: 25000,
       derivedParameterName: "monthlyOperatingBurnUsdc",
-      formulaDescription: "MonthlyBurn_30d: Incurred monthly cash burn rate",
+      formulaDescription: "Estimated 30-day baseline operating expenditure",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num < 0) {
@@ -105,7 +105,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       ],
       defaultValue: "MEDIUM",
       derivedParameterName: "revenueVolatilityBuffer",
-      formulaDescription: "sigma_rev: Reserve expansion multiplier for revenue volatility",
+      formulaDescription: "Reserve expansion buffer for cash-inflow volatility",
       validate: (val) => {
         if (!["LOW", "MEDIUM", "HIGH"].includes(String(val))) {
           return { valid: false, error: "Must select LOW, MEDIUM, or HIGH volatility." };
@@ -127,7 +127,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       ],
       defaultValue: "BALANCED",
       derivedParameterName: "cashSafetyBufferMultiplier",
-      formulaDescription: "B_buffer: Account liquidity floor safety multiplier",
+      formulaDescription: "Account liquidity floor safety multiplier",
       validate: (val) => {
         if (!["CONSERVATIVE", "BALANCED", "LEAN"].includes(String(val))) {
           return { valid: false, error: "Must select CONSERVATIVE, BALANCED, or LEAN buffer." };
@@ -147,7 +147,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "NUMBER",
       defaultValue: 500,
       derivedParameterName: "accountOperatingFloorUsdc",
-      formulaDescription: "Floor_acc: Minimum required balance for operational solvency",
+      formulaDescription: "Minimum required liquid balance for this account",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num < 0) {
@@ -165,7 +165,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "NUMBER",
       defaultValue: 5000,
       derivedParameterName: "dailyHardCapUsdc",
-      formulaDescription: "Cap_daily: Cumulative daily spending ceiling",
+      formulaDescription: "Cumulative daily spending limit",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num <= 0) {
@@ -183,7 +183,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "NUMBER",
       defaultValue: 1000,
       derivedParameterName: "singleTxHumanGateThresholdUsdc",
-      formulaDescription: "Gate_tx: Maximum single transaction amount allowed autonomously",
+      formulaDescription: "Maximum single transaction amount allowed without approval",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num <= 0) {
@@ -201,7 +201,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "NUMBER",
       defaultValue: 2500,
       derivedParameterName: "maxAutonomousSweepLimit",
-      formulaDescription: "Sweep_max: Single-batch yield sweep limit",
+      formulaDescription: "Single-batch yield sweep limit",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num <= 0) {
@@ -222,7 +222,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "NUMBER",
       defaultValue: 1000,
       derivedParameterName: "historicalAverageInvoiceUsdc",
-      formulaDescription: "mu_inv: Baseline expected invoice magnitude",
+      formulaDescription: "Baseline expected invoice amount",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num <= 0) {
@@ -245,7 +245,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       ],
       defaultValue: "STANDARD_5_PCT",
       derivedParameterName: "stealthPriceCreepTolerancePct",
-      formulaDescription: "tau_creep: Maximum allowed price hike percentage without contract amendment",
+      formulaDescription: "Maximum allowed price increase percentage without contract amendment",
       validate: (val) => {
         if (!["STRICT_3_PCT", "STANDARD_5_PCT", "PERMISSIVE_10_PCT"].includes(String(val))) {
           return { valid: false, error: "Must select a valid stealth creep option." };
@@ -267,7 +267,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       ],
       defaultValue: "LOW_1_10",
       derivedParameterName: "autoPayBufferRatio",
-      formulaDescription: "K_buffer: Permitted headroom multiplier for auto-disbursals",
+      formulaDescription: "Permitted headroom multiplier for automated bill payments",
       validate: (val) => {
         if (!["EXACT_1_00", "LOW_1_10", "MEDIUM_1_25"].includes(String(val))) {
           return { valid: false, error: "Must select a valid auto-pay buffer option." };
@@ -284,7 +284,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "NUMBER",
       defaultValue: 48,
       derivedParameterName: "preFlightLeadTimeHours",
-      formulaDescription: "T_lead: Pre-flight runway evaluation window in hours",
+      formulaDescription: "Pre-flight preparation window in hours before due date",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num < 12 || num > 168) {
@@ -305,7 +305,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "PERCENTAGE",
       defaultValue: 80,
       derivedParameterName: "usycYieldSweepRatio",
-      formulaDescription: "R_usyc: Fraction of surplus liquid cash swept into yield assets",
+      formulaDescription: "Fraction of surplus liquid cash swept into yield assets",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num < 10 || num > 95) {
@@ -323,7 +323,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "NUMBER",
       defaultValue: 50,
       derivedParameterName: "minSweepBatchUsdc",
-      formulaDescription: "Min_sweep: Smallest allowed autonomous sweep batch",
+      formulaDescription: "Smallest allowed autonomous sweep batch",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num < 1) {
@@ -341,7 +341,7 @@ export class MathRulesQAEngine implements IMathRulesQAEngine {
       responseType: "PERCENTAGE",
       defaultValue: 15,
       derivedParameterName: "emergencyRecallBufferPct",
-      formulaDescription: "B_recall: Critical threshold percentage triggering automated USYC liquidation",
+      formulaDescription: "Critical threshold percentage triggering automated USYC recall",
       validate: (val) => {
         const num = Number(val);
         if (isNaN(num) || num < 5 || num > 50) {

@@ -82,7 +82,20 @@ export class RecurringProposalRepo {
     return res.rows[0];
   }
 
-  public static async getPendingProposals(): Promise<RecurringLiabilityProposalRecord[]> {
+  public static async getPendingProposals(companyId?: string): Promise<RecurringLiabilityProposalRecord[]> {
+    if (companyId) {
+      const text = `
+        SELECT rlp.*
+        FROM recurring_liability_proposals rlp
+        JOIN treasury_accounts ta ON ta.account_id = rlp.account_id
+        WHERE rlp.status = 'PENDING_HUMAN_APPROVAL'
+          AND ta.company_id = $1
+        ORDER BY rlp.created_at ASC;
+      `;
+      const res = await DbClient.query<RecurringLiabilityProposalRecord>(text, [companyId]);
+      return res.rows;
+    }
+
     const text = `SELECT * FROM recurring_liability_proposals WHERE status = 'PENDING_HUMAN_APPROVAL' ORDER BY created_at ASC;`;
     const res = await DbClient.query<RecurringLiabilityProposalRecord>(text);
     return res.rows;

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { getAddress, isAddress } from "viem";
 import { DbClient } from "../database/dbClient.js";
 import { PolicyLoader } from "../config/policyLoader.js";
@@ -89,24 +90,46 @@ export class ProductionReadinessService {
     await ProductionReadinessService.syncFromDb();
     const blockingIssues: string[] = [];
     const warnings: string[] = [];
+    // Load tenant-scoped policy and vault override when companyId is provided
     const activeConfig = PolicyLoader.getActiveProfile();
-    const profile = activeConfig.profile;
-    const profileName = activeConfig.profileName;
+    let profile: PolicyProfile = activeConfig.profile;
+    let profileName: string = activeConfig.profileName;
+    let effectiveVaultOverride: string | null = ProductionReadinessService.activeVaultOverride;
+    let effectiveVaultAllowlisted: boolean = ProductionReadinessService.isVaultAllowlisted;
+
+    if (companyId) {
+      try {
+        const [tenantPolicy, tenantVault] = await Promise.all([
+          GovernanceRepo.getDynamicPolicy(companyId),
+          GovernanceRepo.getVaultOverride(companyId),
+        ]);
+        if (tenantPolicy?.profile) {
+          profile = tenantPolicy.profile as PolicyProfile;
+          profileName = tenantPolicy.profileName || profileName;
+        }
+        effectiveVaultOverride = tenantVault.active_vault_override;
+        effectiveVaultAllowlisted = tenantVault.is_vault_allowlisted;
+      } catch {
+        // Fallback to active config defaults if tenant governance lookup fails
+        effectiveVaultOverride = null;
+        effectiveVaultAllowlisted = false;
+      }
+    }
 
     // ─────────────────────────────────────────────────────────────────────────────
     // Pillar 1: Replace mock USYC with allowlisted production integration
     // ─────────────────────────────────────────────────────────────────────────────
-    const targetVault = ProductionReadinessService.activeVaultOverride || profile.investment_rules.target_vault;
+    const targetVault = effectiveVaultOverride || profile.investment_rules.target_vault;
     const isMockVault =
       targetVault.toLowerCase().includes("0x1111111111111111111111111111111111111111") ||
       targetVault.toLowerCase().includes("mock");
-    const isAllowlisted = ProductionReadinessService.isVaultAllowlisted || !isMockVault;
+    const isAllowlisted = effectiveVaultAllowlisted || !isMockVault;
 
     let vaultScore = 100;
     let vaultReady = true;
     let vaultDetails = `Target Vault ${targetVault} is integrated as active yield vault.`;
 
-    if (isMockVault && !ProductionReadinessService.activeVaultOverride) {
+    if (isMockVault && !effectiveVaultOverride) {
       vaultScore = 30;
       vaultReady = false;
       vaultDetails = "Mock USYC vault detected. Must be replaced with allowlisted Hashnote institutional contract.";
@@ -133,32 +156,44 @@ export class ProductionReadinessService {
     let policyReady = true;
     const isProductionName = profileName === "PRODUCTION" || profileName === "PRODUCTION_TESTNET";
 
-    const payrollAccount = profile.operating_accounts.find((a) => a.role === "PAYROLL");
-    const opexAccounts = profile.operating_accounts.filter((a) => a.role === "OPEX_DEV" || a.role === "OPEX_INFRA");
+    const pillarAccounts = await TreasuryAccountsRepo.getAllAccounts().catch(() => []);
+    const activeAccounts =
+      profile.operating_accounts.length > 0 ? profile.operating_accounts : pillarAccounts;
+
+    if (activeAccounts.length === 0) {
+      policyScore -= 20;
+      warnings.push("Pillar 2: No operating accounts provisioned in PostgreSQL yet.");
+    }
+
+    const protectedAccounts =
+      profile.operating_accounts.length > 0
+        ? profile.operating_accounts.filter((a) => a.exclude_from_waterfall_draws)
+        : pillarAccounts.filter((a) => a.exclude_from_waterfall);
+
+    for (const acc of protectedAccounts) {
+      const floor = Number(
+        (acc as any).min_floor_usdc ?? (acc as any).min_operating_floor_usdc ?? 0
+      );
+      if (floor < 0) {
+        policyScore -= 30;
+        policyReady = false;
+        blockingIssues.push(
+          `Pillar 2: Ring-fenced account floor (${floor}) cannot be negative.`
+        );
+      }
+    }
 
     if (!isProductionName) {
       policyScore -= 40;
       warnings.push(`Pillar 2: Current active profile is '${profileName}'. Transition to 'PRODUCTION' recommended for live deployment.`);
     }
 
-    if (payrollAccount && payrollAccount.min_floor_usdc < 100.0) {
-      policyScore -= 30;
-      policyReady = false;
-      blockingIssues.push(`Pillar 2: Payroll floor ($${payrollAccount.min_floor_usdc}) is below minimum production safety baseline ($100.00 USDC).`);
-    }
-
-    if (payrollAccount && !payrollAccount.exclude_from_waterfall_draws) {
-      policyScore -= 40;
-      policyReady = false;
-      blockingIssues.push("Pillar 2: Payroll account must strictly enable exclude_from_waterfall_draws.");
-    }
-
     const policyProfileCheck: ProductionPillarCheck = {
       pillar: "Production Policy Profile",
       isReady: policyReady,
       score: Math.max(0, policyScore),
-      details: `Active profile '${profileName}' with ${profile.operating_accounts.length} operating accounts configured.`,
-      metadata: { profileName, accountsCount: profile.operating_accounts.length },
+      details: `Active profile '${profileName}' with ${activeAccounts.length} operating account(s) configured.`,
+      metadata: { profileName, accountsCount: activeAccounts.length },
     };
 
     // ─────────────────────────────────────────────────────────────────────────────
@@ -225,7 +260,9 @@ export class ProductionReadinessService {
     // ─────────────────────────────────────────────────────────────────────────────
     let walletScore = 100;
     let walletReady = true;
-    const dbAccounts = await TreasuryAccountsRepo.getAllAccounts();
+    const dbAccounts = companyId
+      ? await TreasuryAccountsRepo.getAccountsByCompany(companyId)
+      : await TreasuryAccountsRepo.getAllAccounts();
     const activeDbAccounts = dbAccounts.filter((a) => a.is_active);
 
     if (activeDbAccounts.length === 0) {
@@ -255,7 +292,7 @@ export class ProductionReadinessService {
     // ─────────────────────────────────────────────────────────────────────────────
     let vendorScore = 100;
     let vendorReady = true;
-    const vendors = await VendorMasterRepo.getAllVendors();
+    const vendors = await VendorMasterRepo.getAllVendors(companyId);
 
     if (vendors.length === 0) {
       vendorScore = 50;
@@ -288,8 +325,10 @@ export class ProductionReadinessService {
     let monitoringScore = 100;
     let monitoringReady = true;
 
-    // Check Master System Journal hash chain integrity
-    const chainIntegrity = await MasterJournalRepo.verifyChainIntegrity();
+    // Check Master System Journal hash chain integrity (strictly tenant-scoped when companyId is provided)
+    const chainIntegrity = companyId
+      ? await this.verifyTenantJournalIntegrity(companyId)
+      : await MasterJournalRepo.verifyChainIntegrity();
     if (!chainIntegrity.valid) {
       monitoringScore -= 50;
       monitoringReady = false;
@@ -377,6 +416,84 @@ export class ProductionReadinessService {
   }
 
   /**
+   * Verifies cryptographic hash integrity strictly for a single tenant's journal entries
+   * without leaking another tenant's sequence IDs, entry counts, or ledger anomalies.
+   */
+  private async verifyTenantJournalIntegrity(companyId: string): Promise<{
+    valid: boolean;
+    totalEntries: number;
+    brokenAtSequence?: string;
+    details?: string;
+  }> {
+    const res = await DbClient.query<{
+      sequence_id: string;
+      timestamp: Date;
+      account_id: string;
+      action_type: string;
+      debit_account: string;
+      credit_account: string;
+      amount_usdc: string | number;
+      document_ref: string;
+      previous_hash: string;
+      current_hash: string;
+    }>(
+      `SELECT sequence_id, timestamp, account_id, action_type, debit_account,
+              credit_account, amount_usdc, document_ref, previous_hash, current_hash
+       FROM master_system_journal
+       WHERE company_id = $1
+       ORDER BY sequence_id ASC;`,
+      [companyId]
+    );
+
+    const entries = res.rows;
+    if (entries.length === 0) {
+      return { valid: true, totalEntries: 0 };
+    }
+
+    let prevSeq: bigint | null = null;
+    let prevHash: string | null = null;
+
+    for (const entry of entries) {
+      const seq = BigInt(entry.sequence_id);
+      if (prevSeq !== null && prevHash !== null && seq === prevSeq + 1n) {
+        if (entry.previous_hash !== prevHash) {
+          return {
+            valid: false,
+            totalEntries: entries.length,
+            brokenAtSequence: entry.sequence_id,
+            details: `Previous hash mismatch at sequence ${entry.sequence_id}.`,
+          };
+        }
+      }
+
+      const recomputedHash = MasterJournalRepo.computeHash({
+        previousHash: entry.previous_hash,
+        accountId: entry.account_id,
+        actionType: entry.action_type,
+        debitAccount: entry.debit_account,
+        creditAccount: entry.credit_account,
+        amountUsdc: Number(entry.amount_usdc),
+        documentRef: entry.document_ref,
+        timestampIso: new Date(entry.timestamp).toISOString(),
+      });
+
+      if (recomputedHash !== entry.current_hash) {
+        return {
+          valid: false,
+          totalEntries: entries.length,
+          brokenAtSequence: entry.sequence_id,
+          details: `Hash integrity failure at sequence ${entry.sequence_id}.`,
+        };
+      }
+
+      prevSeq = seq;
+      prevHash = entry.current_hash;
+    }
+
+    return { valid: true, totalEntries: entries.length };
+  }
+
+  /**
    * Promotes the system to PRODUCTION policy profile with explicit administrative audit logging.
    */
   public async activateProductionProfile(params: {
@@ -384,8 +501,15 @@ export class ProductionReadinessService {
     vaultAddress?: `0x${string}`;
     reason?: string;
     accountId?: string;
+    companyId?: string;
   }): Promise<{ success: boolean; activatedProfile: string; journalHash: string }> {
-    const { adminEmail, vaultAddress, accountId, reason = "Promoting to Enterprise Production Readiness on Arc L1" } = params;
+    const {
+      adminEmail,
+      vaultAddress,
+      accountId,
+      companyId,
+      reason = "Promoting to Enterprise Production Readiness on Arc L1",
+    } = params;
 
     if (!adminEmail.includes("@")) {
       throw new Error("[ProductionReadinessService] Valid corporate adminEmail is required to activate production profile.");
@@ -396,9 +520,11 @@ export class ProductionReadinessService {
         throw new Error(`[ProductionReadinessService] Invalid vaultAddress: ${vaultAddress}`);
       }
       const checksummed = getAddress(vaultAddress);
-      ProductionReadinessService.activeVaultOverride = checksummed;
-      ProductionReadinessService.isVaultAllowlisted = true;
-      await GovernanceRepo.setVaultOverride(checksummed, true);
+      if (!companyId || companyId === "default") {
+        ProductionReadinessService.activeVaultOverride = checksummed;
+        ProductionReadinessService.isVaultAllowlisted = true;
+      }
+      await GovernanceRepo.setVaultOverride(checksummed, true, companyId || "default");
     }
 
     // Load standard PRODUCTION profile from config
@@ -413,11 +539,16 @@ export class ProductionReadinessService {
     }
 
     // Set dynamic live profile
-    PolicyLoader.setDynamicProfile(prodProfile, "PRODUCTION");
+    if (companyId) {
+      await GovernanceRepo.setDynamicPolicy("PRODUCTION", prodProfile, companyId);
+    } else {
+      PolicyLoader.setDynamicProfile(prodProfile, "PRODUCTION");
+    }
 
     // Append cryptographic voucher to Master System Journal
     const journalEntry = await MasterJournalRepo.appendEntry({
       account_id: "SYSTEM_GOVERNANCE",
+      company_id: companyId,
       action_type: "PRODUCTION_PROFILE_ACTIVATED",
       debit_account: "POLICY_GOVERNANCE",
       credit_account: "PRODUCTION_READINESS",
@@ -426,11 +557,14 @@ export class ProductionReadinessService {
     });
 
     // Log to Account Agent Audit Log
-    const accounts = await TreasuryAccountsRepo.getAllAccounts();
+    const accounts = companyId
+      ? await TreasuryAccountsRepo.getAccountsByCompany(companyId)
+      : await TreasuryAccountsRepo.getAllAccounts();
     const targetAccountId = accountId || accounts.find((a) => a.is_active)?.account_id;
     if (targetAccountId) {
       await AuditLogRepo.appendAuditLog({
         account_id: targetAccountId,
+        company_id: companyId,
         actor_agent: "PolicyComplianceAgent",
         action_type: "PRODUCTION_PROFILE_ACTIVATED",
         amount_usdc: 0.0,
@@ -453,7 +587,8 @@ export class ProductionReadinessService {
    */
   public async replaceYieldVaultIntegration(
     newVaultAddress: `0x${string}`,
-    isAllowlisted = true
+    isAllowlisted = true,
+    companyId?: string
   ): Promise<{ success: boolean; previousVault: string; newVault: string; migrationHash: string }> {
     if (!isAddress(newVaultAddress)) {
       throw new Error(`[ProductionReadinessService] Invalid newVaultAddress: ${newVaultAddress}`);
@@ -461,18 +596,26 @@ export class ProductionReadinessService {
 
     const checksummedAddress = getAddress(newVaultAddress);
     const activeConfig = PolicyLoader.getActiveProfile();
-    const previousVault = activeConfig.profile.investment_rules.target_vault;
+    const previousVault = companyId
+      ? (await GovernanceRepo.getVaultOverride(companyId)).active_vault_override ||
+        activeConfig.profile.investment_rules.target_vault
+      : activeConfig.profile.investment_rules.target_vault;
 
-    ProductionReadinessService.activeVaultOverride = checksummedAddress;
-    ProductionReadinessService.isVaultAllowlisted = isAllowlisted;
-    await GovernanceRepo.setVaultOverride(checksummedAddress, isAllowlisted);
+    if (!companyId || companyId === "default") {
+      ProductionReadinessService.activeVaultOverride = checksummedAddress;
+      ProductionReadinessService.isVaultAllowlisted = isAllowlisted;
+    }
+    await GovernanceRepo.setVaultOverride(checksummedAddress, isAllowlisted, companyId || "default");
 
-    // Mutate live active profile
-    activeConfig.profile.investment_rules.target_vault = checksummedAddress;
-    PolicyLoader.setDynamicProfile(activeConfig.profile, activeConfig.profileName);
+    // Mutate live active profile only for global default calls
+    if (!companyId || companyId === "default") {
+      activeConfig.profile.investment_rules.target_vault = checksummedAddress;
+      PolicyLoader.setDynamicProfile(activeConfig.profile, activeConfig.profileName);
+    }
 
     const journalEntry = await MasterJournalRepo.appendEntry({
       account_id: "CENTRAL_YIELD_VAULT",
+      company_id: companyId,
       action_type: "YIELD_VAULT_CONTRACT_MIGRATED",
       debit_account: "USYC_TOKENIZED_VAULT",
       credit_account: "OLD_VAULT_POSITION",
@@ -523,8 +666,25 @@ export class ProductionReadinessService {
     adminEmail: string,
     clearanceCode: string
   ): Promise<{ circuitBreakerActive: boolean; status: string }> {
-    if (!clearanceCode || clearanceCode.length < 16) {
-      throw new Error("[ProductionReadinessService] Valid administrative clearance code required to disarm emergency circuit breaker.");
+    const expectedKey = process.env.EMERGENCY_DISARM_CLEARANCE_KEY;
+    if (!expectedKey || expectedKey.trim().length === 0) {
+      throw new Error(
+        "FORBIDDEN: EMERGENCY_DISARM_CLEARANCE_KEY is not configured; cannot disarm emergency circuit breaker."
+      );
+    }
+
+    if (!clearanceCode || typeof clearanceCode !== "string" || clearanceCode.trim().length === 0) {
+      throw new Error("FORBIDDEN: Invalid emergency disarm clearance code");
+    }
+
+    const providedBuf = Buffer.from(clearanceCode, "utf8");
+    const expectedBuf = Buffer.from(expectedKey, "utf8");
+    const isMatch =
+      providedBuf.length === expectedBuf.length &&
+      crypto.timingSafeEqual(providedBuf, expectedBuf);
+
+    if (!isMatch) {
+      throw new Error("FORBIDDEN: Invalid emergency disarm clearance code");
     }
 
     ProductionReadinessService.circuitBreakerTriggered = false;
@@ -538,7 +698,7 @@ export class ProductionReadinessService {
       debit_account: "OPERATING_RESERVE",
       credit_account: "EMERGENCY_FREEZE",
       amount_usdc: 0.0,
-      document_ref: `DISARM:${adminEmail}:${clearanceCode}`,
+      document_ref: `DISARM:${adminEmail}:CLEARANCE_VERIFIED`,
     });
 
     return {
@@ -556,7 +716,7 @@ export class ProductionReadinessService {
     return service.triggerEmergencyCircuitBreaker(reason, adminEmail);
   }
 
-  public static async disarmCircuitBreaker(adminEmail = "admin@bizarc.internal", clearanceCode = "EMERGENCY_DISARM_CLEARANCE_KEY_2026") {
+  public static async disarmCircuitBreaker(adminEmail: string, clearanceCode: string) {
     const service = new ProductionReadinessService();
     return service.resetCircuitBreaker(adminEmail, clearanceCode);
   }

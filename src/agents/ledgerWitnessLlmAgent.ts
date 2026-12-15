@@ -36,6 +36,7 @@ Your primary mandate is Golden Rule 1 & Golden Rule 4:
       creditAccount: string;
       amountUsdc: string;
       txHash: string;
+      companyId?: string;
     }
   ) {
     const task = `Witness and record document-linked GL entry for invoice ${voucher.documentRef} on account ${voucher.accountId} for ${voucher.amountUsdc} USDC. Append to master system journal with cryptographic SHA-256 hash chain tied to transaction receipt ${voucher.txHash}.`;

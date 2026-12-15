@@ -45,7 +45,6 @@ export class VendorBankRepo {
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       ON CONFLICT (vendor_id, iban_account_number)
       DO UPDATE SET
-        company_id = EXCLUDED.company_id,
         account_holder_name = EXCLUDED.account_holder_name,
         routing_swift = EXCLUDED.routing_swift,
         bank_name = COALESCE(EXCLUDED.bank_name, vendor_bank_accounts.bank_name),
@@ -55,6 +54,7 @@ export class VendorBankRepo {
         card_token = COALESCE(EXCLUDED.card_token, vendor_bank_accounts.card_token),
         card_network = COALESCE(EXCLUDED.card_network, vendor_bank_accounts.card_network),
         updated_at = NOW()
+      WHERE vendor_bank_accounts.company_id = EXCLUDED.company_id
       RETURNING *;
     `;
 
@@ -75,6 +75,13 @@ export class VendorBankRepo {
     ];
 
     const res = await DbClient.query(query, values);
+    if (res.rows.length === 0) {
+      const err = new Error(
+        `Tenant conflict: bank account for vendor ${params.vendor_id} belongs to another organization.`
+      );
+      (err as any).statusCode = 409;
+      throw err;
+    }
     return res.rows[0];
   }
 
@@ -123,7 +130,21 @@ export class VendorBankRepo {
     return res.rows[0] || null;
   }
 
-  public static async verifyBankAccount(bankAccountId: string, adminId: string): Promise<VendorBankAccountRecord | null> {
+  public static async verifyBankAccount(
+    bankAccountId: string,
+    adminId: string,
+    companyId?: string
+  ): Promise<VendorBankAccountRecord | null> {
+    if (companyId) {
+      const res = await DbClient.query(
+        `UPDATE vendor_bank_accounts 
+         SET is_verified = TRUE, verified_by_admin = $2, updated_at = NOW() 
+         WHERE bank_account_id = $1 AND company_id = $3 
+         RETURNING *;`,
+        [bankAccountId, adminId, companyId]
+      );
+      return res.rows[0] || null;
+    }
     const res = await DbClient.query(
       `UPDATE vendor_bank_accounts 
        SET is_verified = TRUE, verified_by_admin = $2, updated_at = NOW() 

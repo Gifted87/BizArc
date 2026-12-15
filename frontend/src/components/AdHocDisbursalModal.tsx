@@ -1,36 +1,74 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useTreasury } from "../context/TreasuryContext";
+import { getVendors } from "../api/payablesPhase2Api";
 import { Button, Banner, Field, Select, UsdcInput, TextInput } from "../primitives";
 import { formatUsdc, isUsdc } from "../money";
-import { VENDORS } from "../fixtures";
 import { treasuryApi } from "../api/treasuryApi";
 import type * as T from "../types";
 
 export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
-  const { accounts, refreshData, appendJournalVoucher, circuitBreakerTripped } = useTreasury();
+  const { accounts, refreshData, circuitBreakerTripped } = useTreasury();
 
-  const [vendorId, setVendorId] = useState<string>(VENDORS[0]?.vendorId || "vendor_anthropic");
+  const [orgVendors, setOrgVendors] = useState<
+    Array<{ vendorId: string; name: string; authorizedCategory: string }>
+  >([]);
+
+  const [vendorId, setVendorId] = useState<string>("");
   const [sourceAccountId, setSourceAccountId] = useState<string>(
-    accounts[0]?.accountId || "acc_treasury"
+    accounts[0]?.accountId || ""
   );
-  const [rail, setRail] = useState<T.DisbursalRail>("DISBURSAL_VAULT");
   const [rail, setRail] = useState<T.PaymentRail>("DISBURSAL_VAULT");
-  const [category, setCategory] = useState<string>("Cloud & AI");
-  const [amountUsdc, setAmountUsdc] = useState<string>("2500.000000");
+  const [category, setCategory] = useState<string>("Operations");
+  const [amountUsdc, setAmountUsdc] = useState<string>("500.000000");
   const [invoiceId, setInvoiceId] = useState<string>(`INV-${Date.now().toString().slice(-6)}`);
-  const [poReference, setPoReference] = useState<string>("PO-2026-ADHOC");
+  const [poReference, setPoReference] = useState<string>("");
   const [rationale, setRationale] = useState<string>("");
 
-  const [routingNumber, setRoutingNumber] = useState<string>("021000021");
-  const [accountNumber, setAccountNumber] = useState<string>("123456789012");
+  const [bankName, setBankName] = useState<string>("");
+  const [routingNumber, setRoutingNumber] = useState<string>("");
+  const [accountNumber, setAccountNumber] = useState<string>("");
   const [fiatMethod, setFiatMethod] = useState<"WIRE" | "ACH">("ACH");
 
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string>();
   const [success, setSuccess] = useState<string>();
 
-  const selectedVendor = VENDORS.find((v) => v.vendorId === vendorId) || VENDORS[0];
-  const sourceAccount = accounts.find((a) => a.accountId === sourceAccountId) || accounts[0];
+  useEffect(() => {
+    if (!sourceAccountId && accounts[0]?.accountId) {
+      setSourceAccountId(accounts[0].accountId);
+    }
+  }, [accounts, sourceAccountId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getVendors()
+      .then((res) => {
+        if (cancelled || !res.success) return;
+        const rawList = Array.isArray(res.data?.vendors)
+          ? res.data.vendors
+          : Array.isArray((res as any).vendors)
+          ? (res as any).vendors
+          : Array.isArray(res.data)
+          ? res.data
+          : [];
+        const mapped = rawList.map((v: any) => ({
+          vendorId: String(v.vendorId || v.vendor_id || ""),
+          name: String(v.name || v.vendorName || v.vendor_id || ""),
+          authorizedCategory: String(v.authorizedCategory || v.authorized_category || "GENERAL_OPEX"),
+        }));
+        setOrgVendors(mapped);
+        if (mapped[0]?.vendorId) {
+          setVendorId((prev) => prev || mapped[0].vendorId);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const selectedVendor = orgVendors.find((v) => v.vendorId === vendorId);
+  const sourceAccount = accounts.find((a) => a.accountId === sourceAccountId);
 
   const sourceLiquid = parseFloat(sourceAccount?.liquidUsdc || "0");
   const sourceFloor = parseFloat(sourceAccount?.protectedReserveUsdc || "0");
@@ -61,6 +99,19 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
       return;
     }
 
+    if (!sourceAccount || !sourceAccountId) {
+      setErr("Select a valid source operating account first.");
+      return;
+    }
+    if (!selectedVendor || !vendorId) {
+      setErr("Add and select a verified vendor before executing a disbursal.");
+      return;
+    }
+    if (rail === "FIAT_PAYOUT" && (!routingNumber.trim() || !accountNumber.trim())) {
+      setErr("Routing/SWIFT and beneficiary bank account are required for fiat payout.");
+      return;
+    }
+
     setBusy(true);
     setErr(undefined);
     setSuccess(undefined);
@@ -80,9 +131,9 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
 
       if (rail === "FIAT_PAYOUT") {
         payload.fiatDetails = {
-          bankName: "Commercial Clearing Bank",
-          routingNumber,
-          accountNumber,
+          bankName: bankName.trim() || undefined,
+          routingNumber: routingNumber.trim(),
+          accountNumber: accountNumber.trim(),
           subMethod: fiatMethod,
           memo: `Inv ${invoiceId}`,
         };
@@ -93,21 +144,13 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
         throw new Error(res.error || "Disbursal rejected by router/policy gate.");
       }
 
-      const txHash = res.data?.txHash || res.data?.payoutReference || `0x${Date.now().toString(16)}`;
+      const txHash = res.data?.txHash || res.data?.payoutReference || "";
 
-      appendJournalVoucher({
-        timestamp: new Date().toISOString(),
-        accountId: sourceAccountId,
-        actionType: "DISBURSEMENT",
-        debitAccount: `${sourceAccountId}:liquid`,
-        creditAccount: selectedVendor.vendorId,
-        amountUsdc,
-        documentRef: invoiceId,
-        txHash,
-        memo: `Ad-hoc payment to ${selectedVendor.name}: ${rationale}`,
-      });
-
-      setSuccess(`Disbursal executed! Settlement ref: ${txHash.slice(0, 18)}...`);
+      setSuccess(
+        txHash
+          ? `Disbursal executed! Settlement ref: ${txHash.slice(0, 18)}...`
+          : "Disbursal submitted cleanly."
+      );
       await refreshData();
       setTimeout(() => {
         onClose();
@@ -188,11 +231,14 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
                   id={id}
                   value={vendorId}
                   onChange={setVendorId}
-                  options={VENDORS.map((v) => ({
-                    value: v.vendorId,
-                    label: `${v.name} (${v.category})`,
-                    label: `${v.name} (${v.authorizedCategory})`,
-                  }))}
+                  options={
+                    orgVendors.length > 0
+                      ? orgVendors.map((v) => ({
+                          value: v.vendorId,
+                          label: `${v.name} (${v.authorizedCategory})`,
+                        }))
+                      : [{ value: "", label: "No verified vendors yet — add one in Vendors" }]
+                  }
                 />
               )}
             </Field>
@@ -203,10 +249,14 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
                   id={id}
                   value={sourceAccountId}
                   onChange={setSourceAccountId}
-                  options={accounts.map((a) => ({
-                    value: a.accountId,
-                    label: `${a.name} (${formatUsdc(a.liquidUsdc, { symbol: true })})`,
-                  }))}
+                  options={
+                    accounts.length > 0
+                      ? accounts.map((a) => ({
+                          value: a.accountId,
+                          label: `${a.name} (${formatUsdc(a.liquidUsdc, { symbol: true })})`,
+                        }))
+                      : [{ value: "", label: "No operating accounts yet" }]
+                  }
                 />
               )}
             </Field>
@@ -218,7 +268,6 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
                 <Select
                   id={id}
                   value={rail}
-                  onChange={(val) => setRail(val as T.DisbursalRail)}
                   onChange={(val) => setRail(val as T.PaymentRail)}
                   options={[
                     { value: "DISBURSAL_VAULT", label: "Disbursal Vault (Arc L1 Native)" },
@@ -291,7 +340,7 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
               }}
             >
               <strong style={{ fontSize: "0.85rem" }}>Circle Mint Banking Details</strong>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 <Field label="Method">
                   {(id) => (
                     <Select
@@ -305,10 +354,21 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
                     />
                   )}
                 </Field>
+                <Field label="Bank Name">
+                  {(id) => (
+                    <TextInput
+                      id={id}
+                      placeholder="Beneficiary bank name"
+                      value={bankName}
+                      onChange={(e) => setBankName(e.target.value)}
+                    />
+                  )}
+                </Field>
                 <Field label="Routing (ABA)">
                   {(id) => (
                     <TextInput
                       id={id}
+                      placeholder="9-digit ABA routing"
                       value={routingNumber}
                       onChange={(e) => setRoutingNumber(e.target.value)}
                     />
@@ -318,6 +378,7 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
                   {(id) => (
                     <TextInput
                       id={id}
+                      placeholder="Beneficiary account / IBAN"
                       value={accountNumber}
                       onChange={(e) => setAccountNumber(e.target.value)}
                     />
@@ -377,7 +438,14 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
           <Button
             variant="primary"
             onClick={handleDisburse}
-            disabled={busy || !amountUsdc || disbursalAmount <= 0 || !rationale.trim()}
+            disabled={
+              busy ||
+              !sourceAccountId ||
+              !vendorId ||
+              !amountUsdc ||
+              disbursalAmount <= 0 ||
+              !rationale.trim()
+            }
           >
             {busy ? "Routing Disbursal..." : "Disburse Payment Now"}
           </Button>

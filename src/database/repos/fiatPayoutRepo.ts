@@ -112,7 +112,7 @@ export class FiatPayoutRepo {
         burn_tx_hash = COALESCE($3, burn_tx_hash),
         circle_payout_ref = COALESCE($4, circle_payout_ref),
         settled_at = COALESCE($5, settled_at)
-      WHERE payout_id = $1
+      WHERE payout_id = $1 OR circle_payout_ref = $1
       RETURNING *;
     `;
     const res = await DbClient.query(query, [
@@ -125,7 +125,16 @@ export class FiatPayoutRepo {
     return res.rows[0] || null;
   }
 
-  public static async confirmPayoutSettlement(payoutId: string, settledAt = new Date()): Promise<FiatPayoutRecord | null> {
-    return this.updatePayoutStatus(payoutId, "SETTLED", { settled_at: settledAt });
+  public static async confirmPayoutSettlement(payoutIdOrRef: string, settledAt = new Date()): Promise<FiatPayoutRecord | null> {
+    const query = `
+      UPDATE fiat_payout_records
+      SET
+        status = 'SETTLED',
+        settled_at = COALESCE($2, settled_at, NOW())
+      WHERE payout_id = $1 OR circle_payout_ref = $1
+      RETURNING *;
+    `;
+    const res = await DbClient.query(query, [payoutIdOrRef, settledAt]);
+    return res.rows[0] || null;
   }
 }

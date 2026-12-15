@@ -42,11 +42,19 @@ CREATE INDEX IF NOT EXISTS idx_liabilities_vendor ON account_liabilities(vendor_
 CREATE TABLE IF NOT EXISTS vendor_master_registry (
     vendor_id VARCHAR(64) PRIMARY KEY,
     name VARCHAR(128) NOT NULL,
-    verified_payout_address VARCHAR(42) NOT NULL,
+    verified_payout_address VARCHAR(42),
     verified_by_admin VARCHAR(64) NOT NULL,
     last_verified_at TIMESTAMPTZ NOT NULL,
-    change_lock BOOLEAN NOT NULL DEFAULT TRUE
+    change_lock BOOLEAN NOT NULL DEFAULT TRUE,
+    payment_endpoint_url TEXT,
+    payout_rail VARCHAR(64) DEFAULT 'DISBURSAL_VAULT',
+    rail_metadata JSONB DEFAULT '{}'::jsonb
 );
+
+ALTER TABLE vendor_master_registry
+    ADD COLUMN IF NOT EXISTS payment_endpoint_url TEXT,
+    ADD COLUMN IF NOT EXISTS payout_rail VARCHAR(64) DEFAULT 'DISBURSAL_VAULT',
+    ADD COLUMN IF NOT EXISTS rail_metadata JSONB DEFAULT '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_vendor_payout_addr ON vendor_master_registry(verified_payout_address);
 
@@ -106,26 +114,50 @@ CREATE INDEX IF NOT EXISTS idx_journal_account ON master_system_journal(account_
 CREATE INDEX IF NOT EXISTS idx_journal_doc_ref ON master_system_journal(document_ref);
 
 -- ======================================================================================
--- 7. Enterprise Vector Memory (pgvector HNSW Cosine Index)
+-- 7. Enterprise Vector Memory (pgvector HNSW Cosine Index + JSONB Fallback)
 -- Supports RAG for Company Bylaws, MSAs, SLAs, Contracts, Board Minutes, ERP POs & Invoices
 -- ======================================================================================
-CREATE EXTENSION IF NOT EXISTS vector;
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS vector;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pgvector extension not available, using JSONB embedding fallback: %', SQLERRM;
+END $$;
 
 CREATE TABLE IF NOT EXISTS enterprise_vector_memory (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    company_id VARCHAR(64) DEFAULT 'default_org',
     collection VARCHAR(64) NOT NULL, -- 'company_documents', 'msas', 'board_resolutions', 'vendor_masters', 'erp_pos', 'erp_invoices', 'historical_rulings', 'episodic_memory'
     document_id VARCHAR(128) NOT NULL,
     title VARCHAR(255) NOT NULL,
     chunk_index INT NOT NULL DEFAULT 0,
     content TEXT NOT NULL,
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-    embedding vector(1536),
+    embedding_json JSONB,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE enterprise_vector_memory
+    ADD COLUMN IF NOT EXISTS company_id VARCHAR(64) DEFAULT 'default_org',
+    ADD COLUMN IF NOT EXISTS embedding_json JSONB;
+
+CREATE INDEX IF NOT EXISTS idx_vector_memory_company ON enterprise_vector_memory(company_id);
 CREATE INDEX IF NOT EXISTS idx_vector_memory_collection ON enterprise_vector_memory(collection);
 CREATE INDEX IF NOT EXISTS idx_vector_memory_doc_id ON enterprise_vector_memory(document_id);
-CREATE INDEX IF NOT EXISTS idx_vector_memory_hnsw ON enterprise_vector_memory USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector') THEN
+        ALTER TABLE enterprise_vector_memory ADD COLUMN IF NOT EXISTS embedding vector(1536);
+        CREATE INDEX IF NOT EXISTS idx_vector_memory_hnsw
+            ON enterprise_vector_memory USING hnsw (embedding vector_cosine_ops)
+            WITH (m = 16, ef_construction = 64);
+    ELSE
+        RAISE NOTICE 'pgvector type not available; skipping embedding vector(1536) column and HNSW index on enterprise_vector_memory';
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'Skipping pgvector column/index on enterprise_vector_memory: %', SQLERRM;
+END $$;
 
 -- ======================================================================================
 -- 8. Single Continuous Running Context (Blackboard Stream)
@@ -162,9 +194,23 @@ CREATE TABLE IF NOT EXISTS agent_context_compaction_episodes (
     end_seq BIGINT NOT NULL,
     narrative_summary TEXT NOT NULL,
     deterministic_anchors JSONB NOT NULL, -- exact numeric balances, pending liabilities, doc hashes
-    embedding vector(1536),
+    embedding_json JSONB,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE agent_context_compaction_episodes
+    ADD COLUMN IF NOT EXISTS embedding_json JSONB;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector') THEN
+        ALTER TABLE agent_context_compaction_episodes ADD COLUMN IF NOT EXISTS embedding vector(1536);
+    ELSE
+        RAISE NOTICE 'pgvector type not available; skipping embedding vector(1536) column on agent_context_compaction_episodes';
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'Skipping pgvector column on agent_context_compaction_episodes: %', SQLERRM;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_compaction_session_idx ON agent_context_compaction_episodes(session_id, episode_index);
 
@@ -195,6 +241,7 @@ CREATE INDEX IF NOT EXISTS idx_safe_to_invest_created ON dynamic_safe_to_invest(
 -- ======================================================================================
 CREATE TABLE IF NOT EXISTS erp_sync_state (
     sync_id VARCHAR(64) PRIMARY KEY,
+    company_id VARCHAR(64) DEFAULT 'default_org',
     system_type VARCHAR(32) NOT NULL, -- 'ERPNEXT', 'ODOO'
     account_id VARCHAR(64) REFERENCES treasury_accounts(account_id) ON DELETE CASCADE,
     entity_type VARCHAR(64) NOT NULL, -- 'PURCHASE_INVOICE', 'PAYMENT_ENTRY', 'PURCHASE_ORDER', 'STOCK_PICKING'
@@ -206,6 +253,10 @@ CREATE TABLE IF NOT EXISTS erp_sync_state (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE erp_sync_state
+    ADD COLUMN IF NOT EXISTS company_id VARCHAR(64) DEFAULT 'default_org';
+
+CREATE INDEX IF NOT EXISTS idx_erp_sync_company ON erp_sync_state(company_id);
 CREATE INDEX IF NOT EXISTS idx_erp_sync_system ON erp_sync_state(system_type, entity_type);
 CREATE INDEX IF NOT EXISTS idx_erp_sync_account ON erp_sync_state(account_id);
 
@@ -249,6 +300,7 @@ CREATE TABLE IF NOT EXISTS movement_policies (
 -- ======================================================================================
 CREATE TABLE IF NOT EXISTS recurring_liability_proposals (
     proposal_id VARCHAR(64) PRIMARY KEY,
+    company_id VARCHAR(64) DEFAULT 'default_org',
     action_type VARCHAR(32) NOT NULL, -- 'ADD', 'EDIT', 'REMOVE'
     liability_id UUID,
     account_id VARCHAR(64) REFERENCES treasury_accounts(account_id) ON DELETE CASCADE,
@@ -261,6 +313,10 @@ CREATE TABLE IF NOT EXISTS recurring_liability_proposals (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE recurring_liability_proposals
+    ADD COLUMN IF NOT EXISTS company_id VARCHAR(64) DEFAULT 'default_org';
+
+CREATE INDEX IF NOT EXISTS idx_proposals_company ON recurring_liability_proposals(company_id);
 CREATE INDEX IF NOT EXISTS idx_proposals_status ON recurring_liability_proposals(status);
 CREATE INDEX IF NOT EXISTS idx_proposals_account ON recurring_liability_proposals(account_id);
 
@@ -270,6 +326,7 @@ CREATE INDEX IF NOT EXISTS idx_proposals_account ON recurring_liability_proposal
 -- ======================================================================================
 CREATE TABLE IF NOT EXISTS session_key_registry (
     session_key_id VARCHAR(64) PRIMARY KEY,
+    company_id VARCHAR(64) DEFAULT 'default_org',
     account_id VARCHAR(64) REFERENCES treasury_accounts(account_id) ON DELETE CASCADE,
     allowed_recipient VARCHAR(42) NOT NULL,
     max_amount_per_cycle_usdc NUMERIC(18, 6) NOT NULL,
@@ -283,6 +340,10 @@ CREATE TABLE IF NOT EXISTS session_key_registry (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE session_key_registry
+    ADD COLUMN IF NOT EXISTS company_id VARCHAR(64) DEFAULT 'default_org';
+
+CREATE INDEX IF NOT EXISTS idx_session_keys_company ON session_key_registry(company_id);
 CREATE INDEX IF NOT EXISTS idx_session_keys_account ON session_key_registry(account_id);
 CREATE INDEX IF NOT EXISTS idx_session_keys_recipient ON session_key_registry(allowed_recipient);
 
@@ -292,6 +353,7 @@ CREATE INDEX IF NOT EXISTS idx_session_keys_recipient ON session_key_registry(al
 -- ======================================================================================
 CREATE TABLE IF NOT EXISTS erc3009_authorizations (
     nonce VARCHAR(66) PRIMARY KEY,
+    company_id VARCHAR(64) DEFAULT 'default_org',
     from_address VARCHAR(42) NOT NULL,
     to_address VARCHAR(42) NOT NULL,
     amount_raw NUMERIC(30, 0) NOT NULL,
@@ -302,6 +364,10 @@ CREATE TABLE IF NOT EXISTS erc3009_authorizations (
     executed_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE erc3009_authorizations
+    ADD COLUMN IF NOT EXISTS company_id VARCHAR(64) DEFAULT 'default_org';
+
+CREATE INDEX IF NOT EXISTS idx_erc3009_company ON erc3009_authorizations(company_id);
 CREATE INDEX IF NOT EXISTS idx_erc3009_from ON erc3009_authorizations(from_address);
 CREATE INDEX IF NOT EXISTS idx_erc3009_to ON erc3009_authorizations(to_address);
 
@@ -422,6 +488,7 @@ CREATE INDEX IF NOT EXISTS idx_polling_jobs_company ON external_app_polling_jobs
 -- 21. Enforcer Compliance Clearance Codes (Single-Use, Bound to Action, Account, Amount & Expiry)
 CREATE TABLE IF NOT EXISTS compliance_clearance_codes (
     code VARCHAR(64) PRIMARY KEY,
+    company_id VARCHAR(64) DEFAULT 'default_org',
     account_id VARCHAR(64) NOT NULL,
     action_type VARCHAR(64) NOT NULL,
     amount_usdc NUMERIC(18, 6) NOT NULL,
@@ -432,6 +499,10 @@ CREATE TABLE IF NOT EXISTS compliance_clearance_codes (
     recipient_address VARCHAR(42)
 );
 
+ALTER TABLE compliance_clearance_codes
+    ADD COLUMN IF NOT EXISTS company_id VARCHAR(64) DEFAULT 'default_org';
+
+CREATE INDEX IF NOT EXISTS idx_clearance_code_company ON compliance_clearance_codes(company_id);
 CREATE INDEX IF NOT EXISTS idx_clearance_code_status ON compliance_clearance_codes(is_consumed, expires_at);
 CREATE INDEX IF NOT EXISTS idx_clearance_code_account ON compliance_clearance_codes(account_id);
 
@@ -726,14 +797,20 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_company ON account_agent_audit_log(comp
 -- Migration 008: Governance State, Idempotency Records, SIWE Nonces, Account Locks, Discovery Jobs
 
 CREATE TABLE IF NOT EXISTS system_governance_state (
-    id VARCHAR(32) PRIMARY KEY DEFAULT 'default',
+    id VARCHAR(128) PRIMARY KEY DEFAULT 'default',
     circuit_breaker_active BOOLEAN NOT NULL DEFAULT FALSE,
     emergency_reason TEXT,
     emergency_triggered_at TIMESTAMPTZ,
     active_vault_override VARCHAR(42),
     is_vault_allowlisted BOOLEAN NOT NULL DEFAULT FALSE,
+    dynamic_policy JSONB,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE system_governance_state
+    ADD COLUMN IF NOT EXISTS dynamic_policy JSONB;
+ALTER TABLE system_governance_state
+    ALTER COLUMN id TYPE VARCHAR(128);
 
 INSERT INTO system_governance_state (id, circuit_breaker_active, is_vault_allowlisted)
 VALUES ('default', FALSE, FALSE)
@@ -776,5 +853,34 @@ CREATE TABLE IF NOT EXISTS discovery_jobs (
     error TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- ======================================================================================
+-- 30. State Machine Transitions & Notification Reads (Phase 1-5 UI Support)
+-- ======================================================================================
+CREATE TABLE IF NOT EXISTS state_machine_transitions (
+    id BIGSERIAL PRIMARY KEY,
+    company_id VARCHAR(64),
+    instance_id VARCHAR(128),
+    machine_name VARCHAR(64),
+    from_state VARCHAR(64),
+    to_state VARCHAR(64),
+    trigger VARCHAR(128),
+    actor_agent_id INT,
+    actor_agent_name VARCHAR(64),
+    details JSONB,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_state_machine_transitions_company_created
+    ON state_machine_transitions(company_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_state_machine_transitions_instance
+    ON state_machine_transitions(instance_id);
+
+CREATE TABLE IF NOT EXISTS notification_reads (
+    user_id VARCHAR(64),
+    notification_id VARCHAR(128),
+    read_at TIMESTAMPTZ DEFAULT NOW(),
+    PRIMARY KEY (user_id, notification_id)
 );
 

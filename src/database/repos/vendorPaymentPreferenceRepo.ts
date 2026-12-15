@@ -72,7 +72,7 @@ export class VendorPaymentPreferenceRepo {
       params.preferred_rail,
       params.preferred_sub_method || null,
       params.crypto_wallet_address || null,
-      params.crypto_chain_id ?? 5042,
+      params.crypto_chain_id ?? 5042002,
       params.crypto_token_symbol || "USDC",
       params.bank_account_id || null,
       params.service_endpoint_url || null,

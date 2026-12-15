@@ -3,6 +3,7 @@ import { ILlmEngine, createLlmEngine } from "../llm/llmEngine.js";
 import { IngestDocumentInput, MemorySearchResult } from "./types.js";
 
 export class VectorMemoryService {
+  private static pgvectorAvailableCache: boolean | null = null;
   private llmEngine: ILlmEngine;
 
   constructor(llmEngine?: ILlmEngine) {
@@ -10,15 +11,63 @@ export class VectorMemoryService {
   }
 
   /**
-   * Chunks and embeds an enterprise document, storing chunks in PostgreSQL pgvector.
+   * Detects at runtime whether pgvector extension & vector column are available
+   * on enterprise_vector_memory, caching the result for subsequent calls.
    */
-  public async ingestDocument(input: IngestDocumentInput): Promise<number> {
-    const { collection, documentId, title, content, metadata = {}, chunkSize = 800 } = input;
+  public async isPgvectorAvailable(): Promise<boolean> {
+    if (VectorMemoryService.pgvectorAvailableCache !== null) {
+      return VectorMemoryService.pgvectorAvailableCache;
+    }
 
-    // Remove existing chunks for this document to ensure idempotency
+    try {
+      const res = await DbClient.query(
+        `SELECT 1
+         FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND table_name = 'enterprise_vector_memory'
+           AND column_name = 'embedding'
+           AND udt_name = 'vector'
+         LIMIT 1;`
+      );
+      VectorMemoryService.pgvectorAvailableCache = res.rows.length > 0;
+    } catch {
+      VectorMemoryService.pgvectorAvailableCache = false;
+    }
+
+    return VectorMemoryService.pgvectorAvailableCache;
+  }
+
+  private resolveCompanyId(companyId?: string): string {
+    if (companyId === undefined) {
+      return "default_org";
+    }
+    if (typeof companyId !== "string" || !companyId.trim()) {
+      throw new Error("companyId must be a non-empty string when provided.");
+    }
+    return companyId.trim();
+  }
+
+  /**
+   * Chunks and embeds an enterprise document, storing chunks in PostgreSQL
+   * (using pgvector when available, or JSONB embedding_json fallback otherwise).
+   */
+  public async ingestDocument(
+    input: IngestDocumentInput & { companyId?: string },
+    companyId?: string
+  ): Promise<number> {
+    const { collection, documentId, title, content, metadata = {}, chunkSize = 800 } = input;
+    const rawCompanyId =
+      companyId ??
+      input.companyId ??
+      (typeof metadata?.companyId === "string" ? metadata.companyId : undefined) ??
+      (typeof metadata?.company_id === "string" ? metadata.company_id : undefined);
+    const resolvedCompanyId = this.resolveCompanyId(rawCompanyId);
+    const usePgvector = await this.isPgvectorAvailable();
+
+    // Remove existing chunks for this tenant & document to ensure idempotency without cross-tenant deletion
     await DbClient.query(
-      `DELETE FROM enterprise_vector_memory WHERE collection = $1 AND document_id = $2;`,
-      [collection, documentId]
+      `DELETE FROM enterprise_vector_memory WHERE company_id = $1 AND collection = $2 AND document_id = $3;`,
+      [resolvedCompanyId, collection, documentId]
     );
 
     const chunks = this.chunkText(content, chunkSize);
@@ -27,14 +76,43 @@ export class VectorMemoryService {
     for (let i = 0; i < chunks.length; i++) {
       const chunkText = chunks[i];
       const embedding = await this.llmEngine.embedText(`${title}\n${chunkText}`);
-      const embeddingSql = `[${embedding.join(",")}]`;
+      const embeddingJson = JSON.stringify(embedding);
 
-      await DbClient.query(
-        `INSERT INTO enterprise_vector_memory 
-          (collection, document_id, title, chunk_index, content, metadata, embedding)
-         VALUES ($1, $2, $3, $4, $5, $6, $7::vector);`,
-        [collection, documentId, title, i, chunkText, JSON.stringify(metadata), embeddingSql]
-      );
+      if (usePgvector) {
+        const embeddingSql = `[${embedding.join(",")}]`;
+        await DbClient.query(
+          `INSERT INTO enterprise_vector_memory
+            (company_id, collection, document_id, title, chunk_index, content, metadata, embedding, embedding_json)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::vector, $9::jsonb);`,
+          [
+            resolvedCompanyId,
+            collection,
+            documentId,
+            title,
+            i,
+            chunkText,
+            JSON.stringify(metadata),
+            embeddingSql,
+            embeddingJson,
+          ]
+        );
+      } else {
+        await DbClient.query(
+          `INSERT INTO enterprise_vector_memory
+            (company_id, collection, document_id, title, chunk_index, content, metadata, embedding_json)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb);`,
+          [
+            resolvedCompanyId,
+            collection,
+            documentId,
+            title,
+            i,
+            chunkText,
+            JSON.stringify(metadata),
+            embeddingJson,
+          ]
+        );
+      }
       ingestedCount++;
     }
 
@@ -43,51 +121,99 @@ export class VectorMemoryService {
 
   /**
    * Real-time semantic search hook across enterprise documents and ERP memory.
-   * Every agent calls this prior to taking autonomous decisions.
+   * Strictly scoped to the specified tenant (company_id) on both pgvector and JSONB fallback paths.
    */
   public async queryRelevantMemory(
     query: string,
     collectionFilter?: string[],
-    topK: number = 5
+    topK: number = 5,
+    companyId?: string
   ): Promise<MemorySearchResult[]> {
+    const resolvedCompanyId = this.resolveCompanyId(companyId);
     const queryEmbedding = await this.llmEngine.embedText(query);
-    const queryEmbeddingSql = `[${queryEmbedding.join(",")}]`;
+    const usePgvector = await this.isPgvectorAvailable();
 
+    if (usePgvector) {
+      const queryEmbeddingSql = `[${queryEmbedding.join(",")}]`;
+
+      let sql = `
+        SELECT id, collection, document_id, title, chunk_index, content, metadata,
+               (1 - (embedding <=> $1::vector)) AS similarity
+        FROM enterprise_vector_memory
+        WHERE company_id = $2 AND embedding IS NOT NULL
+      `;
+      const params: any[] = [queryEmbeddingSql, resolvedCompanyId];
+
+      if (collectionFilter && collectionFilter.length > 0) {
+        sql += ` AND collection = ANY($3::text[])`;
+        params.push(collectionFilter);
+        sql += ` ORDER BY embedding <=> $1::vector LIMIT $4;`;
+        params.push(topK);
+      } else {
+        sql += ` ORDER BY embedding <=> $1::vector LIMIT $3;`;
+        params.push(topK);
+      }
+
+      const res = await DbClient.query(sql, params);
+
+      return res.rows.map((row: any) => ({
+        id: row.id,
+        collection: row.collection,
+        documentId: row.document_id,
+        title: row.title,
+        chunkIndex: row.chunk_index,
+        content: row.content,
+        metadata: row.metadata || {},
+        similarity: parseFloat(row.similarity) || 0,
+      }));
+    }
+
+    // Fallback: JSONB embedding storage + exact TypeScript cosine similarity
     let sql = `
-      SELECT id, collection, document_id, title, chunk_index, content, metadata,
-             (1 - (embedding <=> $1::vector)) AS similarity
+      SELECT id, collection, document_id, title, chunk_index, content, metadata, embedding_json
       FROM enterprise_vector_memory
+      WHERE company_id = $1 AND embedding_json IS NOT NULL
     `;
-    const params: any[] = [queryEmbeddingSql];
+    const params: any[] = [resolvedCompanyId];
 
     if (collectionFilter && collectionFilter.length > 0) {
-      sql += ` WHERE collection = ANY($2::text[])`;
+      sql += ` AND collection = ANY($2::text[])`;
       params.push(collectionFilter);
-      sql += ` ORDER BY embedding <=> $1::vector LIMIT $3;`;
-      params.push(topK);
-    } else {
-      sql += ` ORDER BY embedding <=> $1::vector LIMIT $2;`;
-      params.push(topK);
     }
 
     const res = await DbClient.query(sql, params);
 
-    return res.rows.map((row: any) => ({
-      id: row.id,
-      collection: row.collection,
-      documentId: row.document_id,
-      title: row.title,
-      chunkIndex: row.chunk_index,
-      content: row.content,
-      metadata: row.metadata || {},
-      similarity: parseFloat(row.similarity) || 0,
-    }));
+    const scored: MemorySearchResult[] = res.rows.map((row: any) => {
+      const rawEmbedding = row.embedding_json;
+      const rowEmbedding: number[] = Array.isArray(rawEmbedding)
+        ? rawEmbedding
+        : typeof rawEmbedding === "string"
+        ? JSON.parse(rawEmbedding)
+        : [];
+
+      const similarity = this.cosineSimilarity(queryEmbedding, rowEmbedding);
+
+      return {
+        id: row.id,
+        collection: row.collection,
+        documentId: row.document_id,
+        title: row.title,
+        chunkIndex: row.chunk_index,
+        content: row.content,
+        metadata: row.metadata || {},
+        similarity,
+      };
+    });
+
+    scored.sort((a, b) => b.similarity - a.similarity);
+    return scored.slice(0, topK);
   }
 
   /**
    * Seeds enterprise ground truth documents (Corporate Bylaws, MSAs, POs, Vendor Registry).
    */
-  public async seedEnterpriseTruth(): Promise<void> {
+  public async seedEnterpriseTruth(companyId?: string): Promise<void> {
+    const resolvedCompanyId = this.resolveCompanyId(companyId);
     const enterpriseDocs: IngestDocumentInput[] = [
       {
         collection: "company_bylaws",
@@ -185,8 +311,29 @@ PO LINKAGE MANDATE: Tied to blanket annual purchase order PO-2026-DD-02.
     ];
 
     for (const doc of enterpriseDocs) {
-      await this.ingestDocument(doc);
+      await this.ingestDocument(doc, resolvedCompanyId);
     }
+  }
+
+  private cosineSimilarity(a: number[], b: number[]): number {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) {
+      return 0;
+    }
+    let dot = 0;
+    let normA = 0;
+    let normB = 0;
+    for (let i = 0; i < a.length; i++) {
+      const av = a[i];
+      const bv = b[i];
+      dot += av * bv;
+      normA += av * av;
+      normB += bv * bv;
+    }
+    const denom = Math.sqrt(normA) * Math.sqrt(normB);
+    if (denom === 0 || !Number.isFinite(denom)) {
+      return 0;
+    }
+    return dot / denom;
   }
 
   private chunkText(text: string, chunkSize: number): string[] {

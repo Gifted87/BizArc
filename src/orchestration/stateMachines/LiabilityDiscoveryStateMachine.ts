@@ -87,7 +87,7 @@ export class LiabilityDiscoveryStateMachine {
     try {
       // 1. Resolve Target Operating Account for Tenant
       const accounts = await TreasuryAccountsRepo.getAccountsByCompany(payload.companyId);
-      const targetAccount = accounts[0] || (await TreasuryAccountsRepo.getAllAccounts())[0];
+      const targetAccount = accounts[0];
       const accountId = targetAccount ? targetAccount.account_id : `acc_${payload.companyId}_ops`;
 
       // 2. State: Forensic 3-Way Match & Payee Verification via LiabilityRadarAgent (#102)
@@ -104,17 +104,28 @@ export class LiabilityDiscoveryStateMachine {
         : undefined;
 
       // Verify Vendor Master Allowlist
-      const vendor = await VendorMasterRepo.getVendorById(payload.vendorId);
+      const vendor = await VendorMasterRepo.getVendorById(payload.vendorId, payload.companyId);
+      if (vendor && vendor.company_id && vendor.company_id !== payload.companyId) {
+        throw new Error(
+          `Tenant conflict: vendor '${payload.vendorId}' belongs to organization '${vendor.company_id}', not '${payload.companyId}'.`
+        );
+      }
       let payeeVerified = false;
 
       if (isFiat) {
         if (vendor) {
           const bank = await VendorBankRepo.getVerifiedBankAccount(payload.vendorId);
+          if (bank && bank.company_id && bank.company_id !== payload.companyId) {
+            throw new Error(
+              `Tenant conflict: bank account for vendor '${payload.vendorId}' belongs to organization '${bank.company_id}', not '${payload.companyId}'.`
+            );
+          }
           if (bank) {
             payeeVerified = true;
           } else if (payload.beneficiaryBankDetails) {
             await VendorBankRepo.createBankAccount({
               vendor_id: payload.vendorId,
+              company_id: payload.companyId,
               account_holder_name: payload.beneficiaryBankDetails.accountHolderName || vendor.name,
               iban_account_number: payload.beneficiaryBankDetails.ibanAccountNumber || payload.payoutAddress || "UNKNOWN",
               routing_swift: payload.beneficiaryBankDetails.routingSwift || "000000000",
@@ -131,6 +142,7 @@ export class LiabilityDiscoveryStateMachine {
         } else {
           await VendorMasterRepo.registerVendor({
             vendor_id: payload.vendorId,
+            company_id: payload.companyId,
             name: payload.vendorName || payload.vendorId,
             verified_payout_address: normalizedAddress || null,
             verified_by_admin: "AUTONOMOUS_RADAR_INGESTION",
@@ -140,6 +152,7 @@ export class LiabilityDiscoveryStateMachine {
           if (payload.beneficiaryBankDetails) {
             await VendorBankRepo.createBankAccount({
               vendor_id: payload.vendorId,
+              company_id: payload.companyId,
               account_holder_name: payload.beneficiaryBankDetails.accountHolderName || payload.vendorName || payload.vendorId,
               iban_account_number: payload.beneficiaryBankDetails.ibanAccountNumber || payload.payoutAddress || "UNKNOWN",
               routing_swift: payload.beneficiaryBankDetails.routingSwift || "000000000",
@@ -166,11 +179,13 @@ export class LiabilityDiscoveryStateMachine {
             const reqId = `SPRS-PAYEE-${payload.vendorId}-${Date.now()}`;
             await PermissionRequestRepo.createRequest({
               request_id: reqId,
+              company_id: payload.companyId,
               action_type: "SECURITY_ESCALATION",
               amount_usdc: payload.amountUsdc,
               reason: `CRITICAL: Payee substitution detected for vendor '${payload.vendorId}'. Claimed address (${payload.payoutAddress}) does not match immutable Vendor Master (${vendor.verified_payout_address}).`,
               status: "PENDING",
               payload: {
+                companyId: payload.companyId,
                 accountId,
                 expected: vendor.verified_payout_address,
                 claimed: payload.payoutAddress,
@@ -190,6 +205,7 @@ export class LiabilityDiscoveryStateMachine {
           // Auto-register new vendor with immutable change_lock
           await VendorMasterRepo.registerVendor({
             vendor_id: payload.vendorId,
+            company_id: payload.companyId,
             name: payload.vendorName || payload.vendorId,
             verified_payout_address: normalizedAddress,
             verified_by_admin: "AUTONOMOUS_RADAR_INGESTION",
@@ -205,6 +221,7 @@ export class LiabilityDiscoveryStateMachine {
       // Autonomous Cognitive Deliberation: Agent executes 3-way match and creates/edits liability via tools
       await this.radarAgent.ingestAndVerifyInvoice(instanceId, {
         accountId,
+        companyId: payload.companyId,
         vendorId: payload.vendorId,
         invoiceId: payload.invoiceId,
         amountUsdc: payload.amountUsdc.toFixed(6),
@@ -260,11 +277,13 @@ export class LiabilityDiscoveryStateMachine {
         const reqId = `SPRS-CREEP-${createdLiab.liability_id}-${Date.now()}`;
         await PermissionRequestRepo.createRequest({
           request_id: reqId,
+          company_id: payload.companyId,
           action_type: "UNEXPECTED_CHARGE_APPROVAL",
           amount_usdc: payload.amountUsdc,
           reason: `Stealth price creep detected: Invoice for '${payload.vendorId}' is >15% higher than historical baseline.`,
           status: "PENDING",
           payload: {
+            companyId: payload.companyId,
             accountId,
             liabilityId: createdLiab.liability_id,
           },

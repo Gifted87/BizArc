@@ -8,6 +8,13 @@ import { UniversalDisbursalIntent, UniversalDisbursalExecutionResult } from "./t
 // Standard ERC-4337 EntryPoint v0.6.0 on EVM/Arc
 export const ENTRY_POINT_ADDRESS = "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789" as const;
 
+export const MODULAR_SESSION_KEY_RAIL_ALIASES = [
+  "MODULAR_SESSION_KEY",
+  "MODULAR_SESSION_KEYS",
+] as const;
+
+export type ModularSessionKeyRailAlias = (typeof MODULAR_SESSION_KEY_RAIL_ALIASES)[number];
+
 export interface PackedUserOperation {
   sender: `0x${string}`;
   nonce: bigint;
@@ -27,6 +34,10 @@ export class ModularSessionKeyRail {
 
   constructor(executor?: ArcTransactionExecutor) {
     this.executor = executor;
+  }
+
+  public static isSessionKeyRail(rail?: string): rail is ModularSessionKeyRailAlias {
+    return rail === "MODULAR_SESSION_KEY" || rail === "MODULAR_SESSION_KEYS";
   }
   /**
    * Registers a persistent scoped session key for an account into PostgreSQL
@@ -95,8 +106,13 @@ export class ModularSessionKeyRail {
       };
     }
 
-    // Invariant 2: Period spending cap validation
-    const currentSpent = Number(record.current_cycle_spent_usdc || 0);
+    // Invariant 2: Period spending cap validation (with automatic cycle window rollover)
+    const nowSec = Math.floor(Date.now() / 1000);
+    const isCycleExpired =
+      record.last_executed_timestamp !== null &&
+      record.last_executed_timestamp !== undefined &&
+      nowSec - Number(record.last_executed_timestamp) >= Number(record.cycle_duration_seconds);
+    const currentSpent = isCycleExpired ? 0 : Number(record.current_cycle_spent_usdc || 0);
     if (currentSpent + intent.amountUsdc > Number(record.max_amount_per_cycle_usdc)) {
       return {
         intentId: intent.intentId,
@@ -113,7 +129,6 @@ export class ModularSessionKeyRail {
     }
 
     // Invariant 3: Expiry validation
-    const nowSec = Math.floor(Date.now() / 1000);
     if (nowSec > Number(record.valid_until_timestamp)) {
       return {
         intentId: intent.intentId,

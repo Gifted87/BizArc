@@ -8,6 +8,7 @@ import { LiabilityRepo, LiabilityDbRecord } from "../database/repos/liabilityRep
 import { MasterJournalRepo } from "../database/repos/masterJournalRepo.js";
 import { AuditLogRepo } from "../database/repos/auditLogRepo.js";
 import { AccountRegistrationService } from "./accountRegistrationService.js";
+import { CircleWalletService } from "../foundation/wallets/circleWalletService.js";
 import { ARC_CONSTANTS } from "../foundation/arc/constants.js";
 import { ArcClientManager } from "../foundation/arc/client.js";
 import { ViemWalletAdapter } from "../foundation/wallets/viemWalletAdapter.js";
@@ -207,17 +208,12 @@ export class EnterpriseOnboardingService {
 
     const mcpData = await mcpConnector.aggregateAllCompanyAppData();
 
-    // Map discovered cost centers
-    const discoveredCostCenters = (params.costCenters || [
-      { id: "acc_engineering", name: "Engineering Operations", role: "OPEX_DEV" as AccountRole },
-      { id: "acc_payroll", name: "Payroll Escrow", role: "PAYROLL" as AccountRole },
-      { id: "acc_marketing", name: "Growth & Marketing", role: "OPEX_GROWTH" as AccountRole },
-      { id: "acc_general_treasury", name: "Central Treasury Reserve", role: "TREASURY_RESERVE" as AccountRole },
-    ]).map((cc) => ({
+    // Map provided cost centers (never invent hardcoded accounts for a business)
+    const discoveredCostCenters = (params.costCenters || []).map((cc) => ({
       accountId: cc.id,
       name: cc.name,
       role: cc.role,
-      allocatedMonthlySpendUsdc: cc.role === "PAYROLL" ? 25000 : 5000,
+      allocatedMonthlySpendUsdc: 0,
     }));
 
     // Classify Two Types of Rules: Mathematical Rules vs Declared Policies
@@ -244,7 +240,7 @@ export class EnterpriseOnboardingService {
 
     const declaredPolicies = {
       costCenterRules: [
-        "Rule 1: Under no circumstances may funds from acc_payroll be swept to yield or used for non-payroll draws.",
+        "Rule 1: Protected ring-fenced accounts must never be swept into external yield or drawn for unrelated expenses.",
         "Rule 2: Vendor invoice payouts require Three-Way Match (PO + Delivery Receipt + Invoice).",
         "Rule 3: Payout address must strictly match immutable Verified Vendor Master Registry.",
       ],
@@ -402,10 +398,22 @@ export class EnterpriseOnboardingService {
     const { profile, committedPolicy, customWallets = {} } = params;
 
     const createdAccounts: TreasuryAccountRecord[] = [];
+    const circleWallets = new CircleWalletService();
     for (const accPolicy of committedPolicy.operating_accounts) {
-      const walletAddress =
-        customWallets[accPolicy.account_id] ||
-        (`0x${crypto.createHash("sha256").update(accPolicy.account_id).digest("hex").slice(0, 40)}` as `0x${string}`);
+      let resolvedAddress: string | undefined = customWallets[accPolicy.account_id];
+      if (!resolvedAddress && circleWallets.isConfigured()) {
+        const provisioned = await circleWallets.createWallet({
+          refId: accPolicy.account_id,
+          name: accPolicy.name,
+        });
+        resolvedAddress = provisioned.address;
+      }
+      if (!resolvedAddress || !/^0x[a-fA-F0-9]{40}$/.test(resolvedAddress.trim())) {
+        throw new Error(
+          `CUSTODY_WALLET_REQUIRED: Account '${accPolicy.account_id}' requires a valid 0x... wallet address or configured Circle Developer-Controlled Wallet credentials.`
+        );
+      }
+      const walletAddress = resolvedAddress.trim().toLowerCase() as `0x${string}`;
 
       const record = await TreasuryAccountsRepo.upsertAccount({
         account_id: accPolicy.account_id,

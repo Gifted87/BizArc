@@ -1,73 +1,118 @@
-# BizArc
+# BizArc — Autonomous Treasury & Financial Operations Platform
 
-BizArc is an experimental corporate treasury and financial operations platform built with TypeScript, PostgreSQL, Solidity, and Circle wallet integrations. The codebase brings together treasury policy and account services, liability and payment workflows, ledger and audit components, an HTTP API, and smart contract examples for Arc L1.
+BizArc is a multi-tenant autonomous treasury, payables, and yield management platform built with TypeScript, PostgreSQL, Solidity smart contracts on **Arc L1** (USDC native gas), Circle Developer-Controlled Wallets / CCTP / Mint payment rails, and a React + Vite + Wagmi web console.
 
-This repository is an active prototype. Integrations, contracts, and operational workflows require configuration and validation for the target environment. Do not use it to manage production funds without an independent security review.
+---
 
-## What is in the repository
+## Core Architecture & Capabilities
 
-- `src/` — TypeScript services, agents, orchestration state machines, database access, payment rails, and the HTTP ingress layer.
-- `contracts/` — Solidity treasury and disbursal vault contracts.
-- `database/` — PostgreSQL schema and SQL migrations.
-- `config/` — business policy and network configuration examples.
-- `scripts/` — server startup, contract compilation and deployment, and account or vendor setup utilities.
-- `tests/` — feature and integration test scripts.
-- `frontend/` — a separate Vite application with its own dependencies and setup instructions.
-- `docs/` — architecture, API, onboarding, payment, security, and ledger documentation. See [the documentation index](docs/README.md).
+- **Clean Empty Tenant Provisioning**: New organizations start with `0` accounts, `0` vendors, and `0` liabilities—supporting sole proprietorships, LLCs, corporations, partnerships, and foundations alike without hardcoded presets or payroll assumptions.
+- **5-Step PostgreSQL-Persisted Onboarding**:
+  1. **Organization & Posture** — Legal entity structure, runway horizon, safety buffer multiplier, and yield sweep guardrails.
+  2. **Accounts & Funding** — Interactive operating account creation with embedded **Operating Account Caps & Floors** (`minOperatingFloorUsdc`, `safetyBufferRatio`, per-tx/daily/weekly/monthly spend caps, ring-fencing, yield limits), real custody wallet binding (user `0x...` EOA or Circle Developer-Controlled Wallets SDK), and immediate per-account deposit coordinates (Arc L1 USDC, CCTP, Circle Mint FedWire/ACH, Card On-Ramp).
+  3. **Liabilities & Automation Rules** — Recurring vendor obligations attached per operating account with embedded **Liability & Invoice Automation Math** (expected baseline, price-creep tolerance %, auto-pay ceiling, pre-flight recall lead time, early-pay discount %, 3-way match, and payee-change auto-freeze).
+  4. **Approver & Yield Vault** — EIP-712 hardware/EOA signing approver registration and smart contract vault binding.
+  5. **Review & Activate** — Persisted summary with live balance refresh and atomic ledger genesis activation.
+- **USYC Yield & Dynamic Liquidity Recall**: Continuous surplus sweeping into ERC-4626 tokenized treasury vaults with automated pre-flight recalls ahead of scheduled obligations, reconciled into **Total Balance**, **Available Cash**, and **Earning Yield (USYC)**.
+- **Multi-Rail Settlement & Two-Layer Authorization**: Supports 5 payment rails (`DISBURSAL_VAULT`, `MODULAR_SESSION_KEY`, `ERC3009_AUTHORIZATION`, `GATEWAY_X402`, and `FIAT_PAYOUT`) alongside Layer-1 policy enforcement and Layer-2 EIP-712 Standardized Permission Request (SPRS) human co-signing.
+- **Cryptographic Double-Entry Audit**: PostgreSQL master journal with sequential SHA-256 hash chaining, emergency circuit breaker controls, RBAC team management, and scoped tenant API keys.
+
+---
+
+## Repository Layout
+
+- `src/` — Backend TypeScript core (daemon, HTTP ingress & domain routers, PostgreSQL repositories, orchestration state machines, LLM agents, payment rails, Circle custody wallets, and security primitives).
+- `contracts/` — Solidity smart contracts (`CentralTreasuryYieldVault`, `DisbursalVault`, `MockUSYCVault`) and compiled ABI exports in `src/contracts/artifacts.ts`.
+- `database/` — PostgreSQL base schema (`schema.sql`) and incremental SQL migrations (`migrations/`).
+- `config/` — Network configuration and dynamic policy baseline (`business_policy.yaml`).
+- `scripts/` — Server startup (`startServer.ts`), Solidity compilation (`compileContracts.ts`), contract deployment (`deployContracts.ts`), and optional demo tenant seeding (`seedDemo.ts`).
+- `frontend/` — React 19 + TypeScript + Vite + Wagmi SPA (see [frontend/README.md](frontend/README.md)).
+- `tests/` — Vitest security invariant tests (`tests/securityInvariants.test.ts`) and integration suites.
+- `docs/` — Technical specifications and architecture guides (see [docs/README.md](docs/README.md)).
+
+---
 
 ## Requirements
 
-- Node.js and npm
-- PostgreSQL for database-backed workflows
-- Arc RPC access and Circle credentials for the corresponding wallet or on-chain integrations
+- **Node.js** (v20+ recommended) and **npm**
+- **PostgreSQL** (local or Docker)
+- Optional integrations depending on enabled flows:
+  - **Arc L1 RPC** & deployed vault addresses (`ARC_RPC_URL`, `CENTRAL_TREASURY_VAULT_ADDRESS`, `DISBURSAL_VAULT_ADDRESS`)
+  - **Circle Developer-Controlled Wallets / Mint** (`CIRCLE_API_KEY`, `CIRCLE_ENTITY_SECRET`, `CIRCLE_WALLET_SET_ID`, `CIRCLE_MINT_FEDWIRE_ROUTING`, `CIRCLE_MINT_FEDWIRE_ACCOUNT`)
+  - **Live LLM Provider** (`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `LLM_API_KEY`)
 
-Some capabilities need external services and contract addresses. You can explore the code and compile the contracts without connecting a live wallet, but deployment and transaction flows need a correctly configured environment.
+---
 
-## Backend setup
+## Quick Start (Local Development)
 
-From the repository root:
+### 1. Install Dependencies & Configure Environment
 
 ```bash
 npm install
-cp .env.example .env
+cp .env.production.example .env
 ```
 
-Edit `.env` with values for the services you intend to use. Keep credentials in `.env`; do not commit them. The example file documents configuration keys for Arc, Circle, PostgreSQL, policy selection, contract addresses, and the admin approver.
+Configure `DATABASE_URL` (or `PGHOST`/`PGPORT`/`PGDATABASE`/`PGUSER`/`PGPASSWORD`) and your secret keys (`JWT_SECRET`, `ENCRYPTION_KEY`) in `.env`. Never commit `.env` or signing keys.
 
-Apply the database schema and start the HTTP server:
+### 2. Run Database Migrations
 
 ```bash
 npm run migrate
-npx tsx scripts/startServer.ts
 ```
 
-The server listens on port `3000` by default. `npx tsx scripts/startServer.ts` starts the API process; it does not deploy contracts or provision production infrastructure.
-
-To compile the Solidity contracts and generate their local artifacts:
+*(Optional)* Seed the sample demo organization:
 
 ```bash
-npm run compile
+npm run seed:demo
 ```
 
-To run the TypeScript build:
+### 3. Build Contracts, Backend & Frontend
 
 ```bash
 npm run build
+cd frontend && npm install && npm run build
 ```
 
-The repository also defines focused test scripts and a combined `npm test` command. Several tests exercise configured integrations, so review their setup and environment requirements before running them.
+### 4. Start Backend & Frontend
 
-## Frontend
+Backend API & Autonomous Daemon (default `http://localhost:3000`):
 
-The frontend is maintained as a separate npm application. Follow its [README](frontend/README.md) for local setup and required API key configuration.
+```bash
+npm start
+```
 
-## Configuration and security
+Frontend Vite Dev Server (`http://localhost:5173`, proxies `/api` to `localhost:3000`):
 
-- Use dedicated development wallets and test networks while evaluating integrations.
-- Store API keys, entity secrets, database credentials, and signing material outside version control.
-- Review policy limits, contract addresses, authorization paths, and transaction behavior before enabling any live operation.
-- Treat the documentation as a description of the intended system design; verify implementation status and behavior in code before relying on a capability.
+```bash
+cd frontend && npm run dev
+```
+
+---
+
+## Verification & Testing
+
+```bash
+# Backend TypeScript check
+npx tsc --noEmit
+
+# Cryptographic, SSRF, TOTP & security invariant tests
+npm run test:security
+
+# Full integration suite
+npm test
+
+# Frontend type-check & production bundle
+cd frontend && npx tsc --noEmit && npm run build
+```
+
+---
+
+## Container Packaging
+
+A multi-stage `Dockerfile`, `docker-compose.yml`, and `.env.production.example` are included in the repository root for containerized PostgreSQL + API + static frontend builds.
+
+---
 
 ## License
 
-The package metadata currently declares the ISC license. See `package.json` and confirm the licensing terms before redistributing the project.
+ISC — see `package.json`.

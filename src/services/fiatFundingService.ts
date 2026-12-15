@@ -19,7 +19,6 @@ export interface FiatOnRampSessionResult {
   targetWalletAddress: string;
   chain: string;
   cliCommandVerbatim: string;
-  checkoutUrl: string;
   checkoutUrl?: string;
   expiresAt: string;
 }
@@ -28,11 +27,13 @@ export interface FiatWireInstructionsResult {
   accountId: string;
   targetWalletAddress: string;
   currency: "USD" | "EUR";
-  beneficiaryName: string;
-  beneficiaryBank: string;
-  routingNumber: string;
-  accountNumber: string;
-  swiftCode: string;
+  configured: boolean;
+  configurationNotice?: string;
+  beneficiaryName: string | null;
+  beneficiaryBank: string | null;
+  routingNumber: string | null;
+  accountNumber: string | null;
+  swiftCode: string | null;
   depositTrackingMemo: string;
   instructions: string;
 }
@@ -90,8 +91,6 @@ export class FiatFundingService {
     // Verbatim Circle CLI command complying with fund-agent-wallet skill
     const cliCommandVerbatim = `circle wallet fund --address ${targetAddress} --chain ${chain} --amount ${params.amountUsdc.toFixed(2)} --token usdc --method fiat --open`;
 
-    // Direct browser checkout URL for web dashboards
-    const checkoutUrl = `https://checkout.circle.com/onramp?session=${sessionId}&address=${targetAddress}&chain=${chain}&amount=${params.amountUsdc}&email=${encodeURIComponent(params.userEmail || "")}`;
     // Direct browser checkout URL for web dashboards via Circle Payment Intents
     let checkoutUrl: string | undefined;
     if (process.env.CIRCLE_API_KEY) {
@@ -178,21 +177,30 @@ export class FiatFundingService {
       // Non-fatal
     }
 
-    const fedwireRouting = process.env.CIRCLE_MINT_FEDWIRE_ROUTING || "CONFIGURED_IN_PORTAL";
-    const fedwireAccount = process.env.CIRCLE_MINT_FEDWIRE_ACCOUNT || "CONFIGURED_IN_PORTAL";
-    const swiftCode = process.env.CIRCLE_MINT_SWIFT || "CONFIGURED_IN_PORTAL";
+    const fedwireRouting = process.env.CIRCLE_MINT_FEDWIRE_ROUTING?.trim() || null;
+    const fedwireAccount = process.env.CIRCLE_MINT_FEDWIRE_ACCOUNT?.trim() || null;
+    const swiftCode = process.env.CIRCLE_MINT_SWIFT?.trim() || null;
+    const beneficiaryName = process.env.CIRCLE_MINT_BENEFICIARY_NAME?.trim() || null;
+    const beneficiaryBank = process.env.CIRCLE_MINT_BANK_NAME?.trim() || null;
+    const configured = Boolean(fedwireRouting && fedwireAccount);
 
     return {
       accountId: params.accountId,
       targetWalletAddress: targetAddress,
       currency,
-      beneficiaryName: process.env.CIRCLE_MINT_BENEFICIARY_NAME || "Circle Internet Financial LLC",
-      beneficiaryBank: process.env.CIRCLE_MINT_BANK_NAME || "Bank of New York Mellon",
+      configured,
+      configurationNotice: configured
+        ? undefined
+        : "Set CIRCLE_MINT_FEDWIRE_ROUTING and CIRCLE_MINT_FEDWIRE_ACCOUNT on the backend server to display live wire/ACH settlement coordinates.",
+      beneficiaryName,
+      beneficiaryBank,
       routingNumber: fedwireRouting,
       accountNumber: fedwireAccount,
       swiftCode,
       depositTrackingMemo,
-      instructions: `Initiate a domestic Fedwire or international SWIFT wire from your corporate bank. You MUST include the depositTrackingMemo '${depositTrackingMemo}' in Wire Reference Field 70 so Circle Mint credits your Arc L1 wallet (${targetAddress}).`,
+      instructions: configured
+        ? `Initiate a domestic Fedwire or international SWIFT wire from your corporate bank. You MUST include the depositTrackingMemo '${depositTrackingMemo}' in Wire Reference Field 70 so Circle Mint credits your Arc L1 wallet (${targetAddress}).`
+        : "Commercial wire settlement coordinates are not configured on this server. Set CIRCLE_MINT_FEDWIRE_ROUTING and CIRCLE_MINT_FEDWIRE_ACCOUNT before initiating a bank wire.",
     };
   }
 

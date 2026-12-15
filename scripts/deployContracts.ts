@@ -1,4 +1,12 @@
-import { createWalletClient, http, publicActions, encodeDeployData } from "viem";
+import {
+  createWalletClient,
+  http,
+  publicActions,
+  encodeDeployData,
+  encodeFunctionData,
+  keccak256,
+  stringToHex,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { arcTestnet } from "viem/chains";
 import fs from "fs";
@@ -111,6 +119,46 @@ async function main() {
     console.log(`✓ DisbursalVault deployed at: ${disbursalVaultAddress}`);
   } else {
     console.log(`Using existing DisbursalVault: ${disbursalVaultAddress}`);
+  }
+
+  // 3b. Grant EXECUTOR_ROLE on DisbursalVault to deployer / executor address
+  const executorRole = keccak256(stringToHex("EXECUTOR_ROLE"));
+  const executorTargets = new Set<`0x${string}`>([account.address]);
+  if (
+    process.env.EXECUTOR_ADDRESS &&
+    process.env.EXECUTOR_ADDRESS.startsWith("0x") &&
+    process.env.EXECUTOR_ADDRESS.length === 42
+  ) {
+    executorTargets.add(process.env.EXECUTOR_ADDRESS as `0x${string}`);
+  }
+
+  for (const targetExecutor of executorTargets) {
+    const alreadyHasRole = await client.readContract({
+      address: disbursalVaultAddress,
+      abi: DisbursalVaultABI,
+      functionName: "hasRole",
+      args: [executorRole, targetExecutor],
+    });
+
+    if (!alreadyHasRole) {
+      console.log(`Granting EXECUTOR_ROLE on DisbursalVault to ${targetExecutor}...`);
+      const grantData = encodeFunctionData({
+        abi: DisbursalVaultABI,
+        functionName: "grantRole",
+        args: [executorRole, targetExecutor],
+      });
+      const grantHash = await client.sendTransaction({
+        account,
+        to: disbursalVaultAddress,
+        data: grantData,
+        maxFeePerGas: gasPrice,
+        maxPriorityFeePerGas: gasPrice,
+      });
+      await client.waitForTransactionReceipt({ hash: grantHash });
+      console.log(`✓ Granted EXECUTOR_ROLE to ${targetExecutor} (tx: ${grantHash})`);
+    } else {
+      console.log(`✓ ${targetExecutor} already has EXECUTOR_ROLE on DisbursalVault`);
+    }
   }
 
   // Update .env file

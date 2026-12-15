@@ -110,10 +110,6 @@ export class PolicyLoader {
       throw new PolicyValidationError(`Profile '${name}' must have an 'operating_accounts' array.`);
     }
 
-    if (profile.operating_accounts.length === 0) {
-      throw new PolicyValidationError(`Profile '${name}' has zero operating accounts configured.`);
-    }
-
     for (const acc of profile.operating_accounts) {
       if (!acc.account_id || !acc.role) {
         throw new PolicyValidationError(

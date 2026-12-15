@@ -39,6 +39,7 @@ Your primary mandate is Golden Rule 2 & Golden Rule 3:
     sessionId: string,
     invoice: {
       accountId: string;
+      companyId?: string;
       vendorId: string;
       invoiceId: string;
       amountUsdc: string;
@@ -50,7 +51,11 @@ Your primary mandate is Golden Rule 2 & Golden Rule 3:
     }
   ) {
     const task = `Perform forensic verification, 3-way match, and payee lock validation for invoice ${invoice.invoiceId} from vendor ${invoice.vendorId} for ${invoice.amountUsdc} USDC on PO ${invoice.poReference || "N/A"} with claimed payout address ${invoice.claimedPayoutAddress}. Verify payee substitution against Vendor Master. If valid and verified, invoke tool 'add_account_liability' to stage the liability in Dynamic Record 1 for account ${invoice.accountId}. If payee mismatch or stealth price creep is detected, reject and alert compliance.`;
-    return this.executeTask(sessionId, task, invoice);
+    const { companyId, ...invoiceMetadata } = invoice;
+    return this.executeTask(sessionId, task, {
+      ...invoiceMetadata,
+      ...(companyId ? { companyId } : {}),
+    });
   }
 }
 

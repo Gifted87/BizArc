@@ -1,20 +1,34 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# BizArc Frontend Console
 
-# Run and deploy your AI Studio app
+React 19 + TypeScript + Vite + Wagmi web interface for the BizArc Autonomous Treasury Platform.
 
-This contains everything you need to run your app locally.
+## Prerequisites
 
-View your app in AI Studio: https://ai.studio/apps/9127f9ba-154e-41df-8694-db6c9f8fbe1b
+- Node.js (v20+ recommended)
+- Running BizArc backend API on `http://localhost:3000` (Vite proxies `/api` requests automatically via `frontend/vite.config.ts`)
 
-## Run Locally
+## Local Development
 
-**Prerequisites:**  Node.js
+```bash
+npm install
+npm run dev
+```
 
+Opens at `http://localhost:5173`.
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+## Type-Check & Production Build
+
+```bash
+npx tsc --noEmit
+npm run build
+```
+
+Outputs the production static bundle to `frontend/dist/`.
+
+## End-to-End Tests
+
+Playwright smoke specs live under `frontend/e2e/`:
+
+```bash
+npx playwright test
+```

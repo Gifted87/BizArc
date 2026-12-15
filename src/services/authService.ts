@@ -2,7 +2,11 @@ import { UserRepo, SafeUserRecord, UserRecord } from "../database/repos/userRepo
 import { TenantRepo, TenantRecord } from "../database/repos/tenantRepo.js";
 import { TenantMembershipRepo, TenantRole } from "../database/repos/tenantMembershipRepo.js";
 import { UserSessionRepo, PopulatedSession } from "../database/repos/userSessionRepo.js";
+import { CompanyProfileRepo } from "../database/repos/companyProfileRepo.js";
+import { WizardSessionRepo } from "../database/repos/wizardSessionRepo.js";
 import { PasswordHasher } from "../security/passwordHasher.js";
+import { decryptSecret } from "../security/secretCipher.js";
+import { verifyTotpCode } from "../security/totp.js";
 
 export interface SignUpParams {
   email: string;
@@ -93,6 +97,36 @@ export class AuthService {
       status: "ACTIVE",
     });
 
+    // 4b. Provision clean empty organization profile & onboarding session in PostgreSQL
+    await CompanyProfileRepo.upsertProfile({
+      company_id: tenant.tenant_id,
+      company_name: tenant.name,
+      business_description: "",
+      connected_apps: [],
+      discovered_cost_centers: [],
+      inferred_policies: {
+        mathematicalRules: {},
+        declaredPolicies: {},
+      },
+      activation_status: "PENDING_ACTIVATION",
+    });
+
+    await WizardSessionRepo.createSession({
+      sessionId: `wiz_${tenant.tenant_id.slice(0, 24)}_${Date.now()}`,
+      companyId: tenant.tenant_id,
+      entryPath: "MANUAL",
+      totalSteps: 5,
+      initialDraft: {
+        step1_profile: {
+          companyName: tenant.name,
+          businessType: "OTHER",
+          jurisdiction: tenant.country || "US",
+          reportingCurrency: "USDC",
+          adminEmail: user.email,
+        },
+      },
+    });
+
     // 5. Create persistent session (30 days validity)
     const rawSessionToken = PasswordHasher.generateSecureToken("session_user", 32);
     const tokenHash = PasswordHasher.hashToken(rawSessionToken);
@@ -129,6 +163,7 @@ export class AuthService {
   public static async login(params: {
     email: string;
     password: string;
+    mfaCode?: string;
     userAgent?: string;
     ipAddress?: string;
   }): Promise<AuthResponse> {
@@ -149,6 +184,20 @@ export class AuthService {
     const isPasswordValid = await PasswordHasher.verifyPassword(params.password, user.password_hash);
     if (!isPasswordValid) {
       throw new Error("INVALID_CREDENTIALS: Invalid email or password.");
+    }
+
+    if (user.mfa_enabled && user.mfa_secret) {
+      const mfaCode = params.mfaCode?.trim();
+      if (!mfaCode) {
+        throw new Error("MFA_REQUIRED: Enter the 6-digit authenticator code to complete sign-in.");
+      }
+
+      const secret = user.mfa_secret.startsWith("enc:")
+        ? decryptSecret(user.mfa_secret)
+        : user.mfa_secret;
+      if (!verifyTotpCode(secret, mfaCode)) {
+        throw new Error("INVALID_MFA_CODE: Invalid or expired 2FA code.");
+      }
     }
 
     // Resolve user's accessible tenants

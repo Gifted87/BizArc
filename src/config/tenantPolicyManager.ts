@@ -253,7 +253,7 @@ export class TenantPolicyManager implements ITenantPolicyManager {
 
     // 5. Derive Dynamic Investment Rules
     const investmentRules: InvestmentRulesPolicy = {
-      target_vault: "0x4444444444444444444444444444444444444444", // USYC Tokenized Vault
+      target_vault: (process.env.CENTRAL_TREASURY_VAULT_ADDRESS || "") as `0x${string}`,
       max_company_allocation_ratio: resolveParameterValue(qaMap, "usycYieldSweepRatio", 0.85),
       min_sweep_amount_usdc: resolveParameterValue(qaMap, "minSweepBatchUsdc", 10.0),
       auto_sweep_enabled: true,

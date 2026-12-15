@@ -131,6 +131,7 @@ export class PredictiveRefunderService {
    */
   public async scanUpcomingLiabilities(params?: {
     accountId?: string;
+    companyId?: string;
     baseLeadTimeSeconds?: number;
     referenceTime?: Date;
   }): Promise<DynamicLiabilityRecord[]> {
@@ -141,20 +142,30 @@ export class PredictiveRefunderService {
     const maxHorizonDate = new Date(now.getTime() + (baseLead + REDEMPTION_LEAD_TIME.WEEKEND_BUFFER_SECONDS) * 1000);
 
     let sql = `
-      SELECT liability_id, account_id, vendor_id, title, amount_usdc, due_date, 
-             frequency_cron, payout_address, source_invoice_hash, source_po_hash, 
-             status, created_at, updated_at
-      FROM account_liabilities
-      WHERE status = 'SCHEDULED' AND due_date >= $1 AND due_date <= $2
+      SELECT al.liability_id, al.account_id, al.vendor_id, al.title, al.amount_usdc, al.due_date, 
+             al.frequency_cron, al.payout_address, al.source_invoice_hash, al.source_po_hash, 
+             al.status, al.created_at, al.updated_at
+      FROM account_liabilities al
     `;
     const queryParams: any[] = [now.toISOString(), maxHorizonDate.toISOString()];
 
-    if (params?.accountId) {
-      sql += ` AND account_id = $3`;
-      queryParams.push(params.accountId);
+    if (params?.companyId) {
+      sql += ` JOIN treasury_accounts ta ON ta.account_id = al.account_id`;
     }
 
-    sql += ` ORDER BY due_date ASC;`;
+    sql += ` WHERE al.status = 'SCHEDULED' AND al.due_date >= $1 AND al.due_date <= $2`;
+
+    if (params?.accountId) {
+      queryParams.push(params.accountId);
+      sql += ` AND al.account_id = $${queryParams.length}`;
+    }
+
+    if (params?.companyId) {
+      queryParams.push(params.companyId);
+      sql += ` AND ta.company_id = $${queryParams.length}`;
+    }
+
+    sql += ` ORDER BY al.due_date ASC;`;
 
     const res = await DbClient.query(sql, queryParams);
     const candidateLiabilities: DynamicLiabilityRecord[] = res.rows.map((row) => ({

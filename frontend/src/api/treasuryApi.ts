@@ -1,151 +1,193 @@
 /**
  * BizArc Treasury & Liquidity Engine - Live HTTP & SSE Client
- * Connects frontend directly to SystemHttpServer endpoints.
+ * Delegates all HTTP calls through the centralized typed httpClient
+ * so real Bearer tokens and active tenant companyId are always attached.
  */
 
-export interface ApiResponse<T = any> {
-  success: boolean;
-  data?: T;
-  error?: string;
-  [key: string]: any;
-}
+import {
+  apiRequest,
+  getActiveCompanyId,
+  getAuthToken,
+  setActiveCompanyId,
+  setAuthToken,
+  type ApiResponse,
+} from "./httpClient";
 
-const BASE_URL = ""; // Relies on Vite proxy to http://localhost:3000
+export type { ApiResponse };
 
 class TreasuryApiClient {
-  private token: string | null = null;
-  private companyId: string | null = "org_bizglobal";
+  private companyId: string | null = null;
 
   public setToken(token: string | null) {
-    this.token = token;
+    setAuthToken(token);
   }
 
   public setCompanyId(companyId: string | null) {
     this.companyId = companyId;
+    setActiveCompanyId(companyId);
   }
 
-  private async fetchJson<T>(
+  private resolveCompanyId(override?: string): string | undefined {
+    return override || getActiveCompanyId() || this.companyId || undefined;
+  }
+
+  private async fetchJson<T = any>(
     path: string,
-    options: RequestInit = {}
+    options: RequestInit = {},
+    companyId?: string
   ): Promise<ApiResponse<T>> {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...(options.headers as Record<string, string>),
-    };
-
-    if (this.token) {
-      headers["Authorization"] = `Bearer ${this.token}`;
-    }
-
-    // Attach tenant companyId in query if GET and present
-    let url = `${BASE_URL}${path}`;
-    if (this.companyId && !url.includes("companyId=")) {
-      const sep = url.includes("?") ? "&" : "?";
-      url = `${url}${sep}companyId=${encodeURIComponent(this.companyId)}`;
-    }
-
-    try {
-      const res = await fetch(url, { ...options, headers });
-      const data = await res.json();
-      return data;
-    } catch (err: any) {
-      return {
-        success: false,
-        error: err.message || "Network request failed",
-      };
-    }
+    return apiRequest<T>(path, {
+      ...options,
+      companyId: companyId ?? this.resolveCompanyId(),
+    });
   }
 
   // --- Treasury Cockpit & Balances ---
   public async getDistribution(companyId?: string) {
-    const query = companyId ? `?companyId=${companyId}` : "";
-    return this.fetchJson(`/api/treasury/distribution${query}`);
+    const query = companyId ? `?companyId=${encodeURIComponent(companyId)}` : "";
+    return this.fetchJson(`/api/treasury/distribution${query}`, {}, companyId);
   }
 
   public async getSafeToInvest(accountId = "acc_primary", companyId?: string) {
-    const query = `?accountId=${encodeURIComponent(accountId)}${companyId ? `&companyId=${companyId}` : ""}`;
-    return this.fetchJson(`/api/treasury/safe-to-invest${query}`);
+    const query = `?accountId=${encodeURIComponent(accountId)}${
+      companyId ? `&companyId=${encodeURIComponent(companyId)}` : ""
+    }`;
+    return this.fetchJson(`/api/treasury/safe-to-invest${query}`, {}, companyId);
   }
 
   public async getShortfalls(companyId?: string) {
-    const query = companyId ? `?companyId=${companyId}` : "";
-    return this.fetchJson(`/api/treasury/shortfalls${query}`);
+    const query = companyId ? `?companyId=${encodeURIComponent(companyId)}` : "";
+    return this.fetchJson(`/api/treasury/shortfalls${query}`, {}, companyId);
   }
 
   public async runShortfallRebalance(companyId?: string) {
-    return this.fetchJson(`/api/treasury/shortfalls/run`, {
-      method: "POST",
-      body: JSON.stringify({ companyId: companyId || this.companyId }),
-    });
+    return this.fetchJson(
+      `/api/treasury/shortfalls/run`,
+      {
+        method: "POST",
+        body: JSON.stringify({ companyId: this.resolveCompanyId(companyId) }),
+      },
+      companyId
+    );
   }
 
   // --- Yield Machine & Rebalancing ---
   public async getYieldPerformance(companyId?: string) {
-    const query = companyId ? `?companyId=${companyId}` : "";
-    return this.fetchJson(`/api/yield/performance${query}`);
+    const query = companyId ? `?companyId=${encodeURIComponent(companyId)}` : "";
+    return this.fetchJson(`/api/yield/performance${query}`, {}, companyId);
   }
 
   public async getYieldMoves(accountId?: string, limit = 50, companyId?: string) {
     let query = `?limit=${limit}`;
     if (accountId) query += `&accountId=${encodeURIComponent(accountId)}`;
     if (companyId) query += `&companyId=${encodeURIComponent(companyId)}`;
-    return this.fetchJson(`/api/treasury/yield/moves${query}`);
+    return this.fetchJson(`/api/treasury/yield/moves${query}`, {}, companyId);
   }
 
-  public async executeSweep(accountId = "acc_primary", amountUsdc?: string | number, companyId?: string) {
-    return this.fetchJson(`/api/yield/sweep`, {
-      method: "POST",
-      body: JSON.stringify({ accountId, amountUsdc, companyId: companyId || this.companyId }),
-    });
+  public async executeSweep(
+    accountId = "acc_primary",
+    amountUsdc?: string | number,
+    companyId?: string
+  ) {
+    return this.fetchJson(
+      `/api/yield/sweep`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          accountId,
+          amountUsdc,
+          companyId: this.resolveCompanyId(companyId),
+        }),
+      },
+      companyId
+    );
   }
 
-  public async executeRecall(accountId = "acc_primary", amountUsdc: number | string = 0, companyId?: string) {
-    return this.fetchJson(`/api/yield/recall`, {
-      method: "POST",
-      body: JSON.stringify({ accountId, amountUsdc, companyId: companyId || this.companyId }),
-    });
+  public async executeRecall(
+    accountId = "acc_primary",
+    amountUsdc: number | string = 0,
+    companyId?: string
+  ) {
+    return this.fetchJson(
+      `/api/yield/recall`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          accountId,
+          amountUsdc,
+          companyId: this.resolveCompanyId(companyId),
+        }),
+      },
+      companyId
+    );
   }
 
   // --- Operating Accounts ---
   public async getAccounts(companyId?: string) {
-    const query = companyId ? `?companyId=${companyId}` : "";
-    return this.fetchJson(`/api/accounts${query}`);
+    const query = companyId ? `?companyId=${encodeURIComponent(companyId)}` : "";
+    return this.fetchJson(`/api/accounts${query}`, {}, companyId);
   }
 
   public async createAccount(payload: {
     accountId: string;
     name: string;
     role: string;
+    walletAddress?: string;
     minOperatingFloorUsdc: number;
     safetyBufferRatio: number;
     perTxCapUsdc?: number;
     dailyCapUsdc?: number;
+    weeklyCapUsdc?: number;
+    monthlyCapUsdc?: number;
+    allowYieldSweep?: boolean;
+    maxAutonomousSweepUsdc?: number;
     maxAutonomousSweepLimit?: number;
     excludeFromWaterfall?: boolean;
+    authorizedCategories?: string[];
     companyId?: string;
   }) {
-    return this.fetchJson(`/api/accounts`, {
-      method: "POST",
-      body: JSON.stringify({ ...payload, companyId: payload.companyId || this.companyId }),
-    });
+    return this.fetchJson(
+      `/api/accounts`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...payload,
+          companyId: this.resolveCompanyId(payload.companyId),
+        }),
+      },
+      payload.companyId
+    );
   }
 
   public async updateAccount(
     accountId: string,
     payload: {
+      name?: string;
       minOperatingFloorUsdc?: number;
       safetyBufferRatio?: number;
       perTxCapUsdc?: number;
       dailyCapUsdc?: number;
+      weeklyCapUsdc?: number;
+      monthlyCapUsdc?: number;
+      allowYieldSweep?: boolean;
+      maxAutonomousSweepUsdc?: number;
       maxAutonomousSweepLimit?: number;
       excludeFromWaterfall?: boolean;
+      authorizedCategories?: string[];
       companyId?: string;
     }
   ) {
-    return this.fetchJson(`/api/accounts/${encodeURIComponent(accountId)}`, {
-      method: "PUT",
-      body: JSON.stringify({ ...payload, companyId: payload.companyId || this.companyId }),
-    });
+    return this.fetchJson(
+      `/api/accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          ...payload,
+          companyId: this.resolveCompanyId(payload.companyId),
+        }),
+      },
+      payload.companyId
+    );
   }
 
   public async transferFunds(payload: {
@@ -156,15 +198,19 @@ class TreasuryApiClient {
     reason?: string;
     companyId?: string;
   }) {
-    return this.fetchJson(`/api/accounts/transfer`, {
-      method: "POST",
-      body: JSON.stringify({
-        ...payload,
-        reason: payload.reason || payload.memo,
-        memo: payload.memo || payload.reason,
-        companyId: payload.companyId || this.companyId,
-      }),
-    });
+    return this.fetchJson(
+      `/api/accounts/transfer`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...payload,
+          reason: payload.reason || payload.memo,
+          memo: payload.memo || payload.reason,
+          companyId: this.resolveCompanyId(payload.companyId),
+        }),
+      },
+      payload.companyId
+    );
   }
 
   // --- Account Funding & Wires ---
@@ -183,15 +229,22 @@ class TreasuryApiClient {
       companyId?: string;
     }
   ) {
-    return this.fetchJson(`/api/accounts/${encodeURIComponent(accountId)}/fund`, {
-      method: "POST",
-      body: JSON.stringify({ ...payload, companyId: payload.companyId || this.companyId }),
-    });
+    return this.fetchJson(
+      `/api/accounts/${encodeURIComponent(accountId)}/fund`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...payload,
+          companyId: this.resolveCompanyId(payload.companyId),
+        }),
+      },
+      payload.companyId
+    );
   }
 
   public async getWireInstructions(accountId = "acc_primary", currency = "USD") {
     return this.fetchJson(
-      `/api/funding/fiat/wire-instructions?accountId=${encodeURIComponent(accountId)}&currency=${currency}`
+      `/api/funding/fiat/wire-instructions?accountId=${encodeURIComponent(accountId)}&currency=${encodeURIComponent(currency)}`
     );
   }
 
@@ -211,7 +264,8 @@ class TreasuryApiClient {
     sourceBank?: string;
   }) {
     const accountId = payload.accountId || payload.targetAccountId || "acc_primary";
-    const depositReference = payload.depositReference || payload.wireReference || `FIAT_DEP_${Date.now()}`;
+    const depositReference =
+      payload.depositReference || payload.wireReference || `FIAT_DEP_${Date.now()}`;
     return this.fetchJson(`/api/funding/fiat/deposit-reconcile`, {
       method: "POST",
       body: JSON.stringify({
@@ -247,10 +301,21 @@ class TreasuryApiClient {
 
   // --- SPRS, Governance & Onboarding ---
   public async payLiability(liabilityId: string, companyId?: string) {
-    return this.fetchJson(`/api/disbursal/trigger-due`, {
-      method: "POST",
-      body: JSON.stringify({ liabilityId, companyId: companyId || this.companyId }),
-    });
+    return this.fetchJson(
+      `/api/disbursal/trigger-due`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          liabilityId,
+          companyId: this.resolveCompanyId(companyId),
+        }),
+      },
+      companyId
+    );
+  }
+
+  public async getSprSigningPayload(requestId: string) {
+    return this.fetchJson(`/api/sprs/${encodeURIComponent(requestId)}/signing-payload`);
   }
 
   public async signSpr(requestId: string, adminSignature?: string, memo?: string) {
@@ -286,11 +351,25 @@ class TreasuryApiClient {
     });
   }
 
-  public async disputeLiability(liabilityId: string, reason?: string, accountId?: string, companyId?: string) {
-    return this.fetchJson(`/api/liabilities/dispute`, {
-      method: "POST",
-      body: JSON.stringify({ liabilityId, reason, accountId, companyId: companyId || this.companyId }),
-    });
+  public async disputeLiability(
+    liabilityId: string,
+    reason?: string,
+    accountId?: string,
+    companyId?: string
+  ) {
+    return this.fetchJson(
+      `/api/liabilities/dispute`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          liabilityId,
+          reason,
+          accountId,
+          companyId: this.resolveCompanyId(companyId),
+        }),
+      },
+      companyId
+    );
   }
 
   public async disburseManual(payload: {
@@ -308,17 +387,31 @@ class TreasuryApiClient {
     fiatDetails?: any;
     cryptoDetails?: any;
   }) {
-    return this.fetchJson(`/api/disbursals/manual`, {
-      method: "POST",
-      body: JSON.stringify({ ...payload, companyId: payload.companyId || this.companyId }),
-    });
+    return this.fetchJson(
+      `/api/disbursals/manual`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...payload,
+          companyId: this.resolveCompanyId(payload.companyId),
+        }),
+      },
+      payload.companyId
+    );
   }
 
   public async disburseAdHoc(payload: any) {
-    return this.fetchJson(`/api/payments/ad-hoc`, {
-      method: "POST",
-      body: JSON.stringify({ ...payload, companyId: payload.companyId || this.companyId }),
-    });
+    return this.fetchJson(
+      `/api/payments/ad-hoc`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...payload,
+          companyId: this.resolveCompanyId(payload?.companyId),
+        }),
+      },
+      payload?.companyId
+    );
   }
 
   public async activateOnboarding(sessionId = "default_session") {
@@ -332,25 +425,42 @@ class TreasuryApiClient {
   public subscribeToEvents(
     onEvent: (event: { type: string; data: any }) => void
   ): () => void {
-    const sseUrl = `${BASE_URL}/api/events`;
+    const token = getAuthToken();
+    const cid = this.resolveCompanyId();
+    const params = new URLSearchParams();
+    if (token) params.set("token", token);
+    if (cid) params.set("companyId", cid);
+    const qs = params.toString();
+    const sseUrl = qs ? `/api/events?${qs}` : `/api/events`;
     const eventSource = new EventSource(sseUrl);
 
     eventSource.onmessage = (e) => {
       try {
         const parsed = JSON.parse(e.data);
         onEvent({ type: "message", data: parsed });
-      } catch {}
+      } catch {
+        // Ignore malformed payloads
+      }
     };
 
     const registeredEvents = [
       "balance:mutated",
-      "yield:swept",
-      "yield:recalled",
-      "deposit:confirmed",
+      "liability:mutated",
       "sprs:created",
+      "sprs:approved",
+      "sprs:rejected",
+      "deposit:confirmed",
+      "discovery:completed",
       "circuit_breaker:tripped",
       "circuit_breaker:disarmed",
-      "discovery:completed",
+      "ledger:appended",
+      "state_machine:transition",
+      "yield:swept",
+      "yield:recalled",
+      "agent:started",
+      "agent:completed",
+      "agent:error",
+      "agent:telemetry",
     ];
 
     registeredEvents.forEach((evType) => {
@@ -358,7 +468,9 @@ class TreasuryApiClient {
         try {
           const parsed = JSON.parse(e.data);
           onEvent({ type: evType, data: parsed });
-        } catch {}
+        } catch {
+          // Ignore malformed payloads
+        }
       });
     });
 

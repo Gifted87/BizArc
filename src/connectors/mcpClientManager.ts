@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { TenantOAuthRepo } from "../database/repos/tenantOAuthRepo.js";
+import { decryptSecret } from "../security/secretCipher.js";
 import { MissingVendorCredentialsError } from "./vendorBillingTypes.js";
 
 export interface McpClientSession {
@@ -57,10 +58,14 @@ export class McpClientManager {
     );
 
     if (serverUrl) {
+      const accessToken = token?.access_token_encrypted
+        ? decryptSecret(token.access_token_encrypted)
+        : undefined;
+
       const sseTransport = new SSEClientTransport(new URL(serverUrl), {
         eventSourceInit: {
-          headers: token?.access_token_encrypted
-            ? { Authorization: `Bearer ${token.access_token_encrypted}` }
+          headers: accessToken
+            ? { Authorization: `Bearer ${accessToken}` }
             : {},
         } as any,
       });

@@ -146,9 +146,13 @@ export class UnifiedAssetAggregatorService {
    */
   public async getAccountAssetDistribution(
     accountId: string,
-    overrides?: { liquidUsdc?: number | bigint | string; investedUsyc?: number | bigint | string }
+    overrides?: { liquidUsdc?: number | bigint | string; investedUsyc?: number | bigint | string },
+    companyId?: string
   ): Promise<AccountAssetDistribution> {
-    const account = await TreasuryAccountsRepo.getAccountById(accountId);
+    const normalizedCompanyId = typeof companyId === "string" && companyId.trim() ? companyId.trim() : undefined;
+    const account = normalizedCompanyId
+      ? await TreasuryAccountsRepo.getAccountByIdAndCompany(accountId, normalizedCompanyId)
+      : await TreasuryAccountsRepo.getAccountById(accountId);
     if (!account) {
       throw new Error(`AccountNotFoundError: Account '${accountId}' does not exist in TreasuryAccountsRepo.`);
     }
@@ -188,7 +192,7 @@ export class UnifiedAssetAggregatorService {
     const totalEffectiveRaw = liquidRaw + investedRaw;
 
     // 3. Query 30-Day Committed Liabilities from Dynamic Record 1
-    const liabilities30d = await LiabilityRepo.getUpcomingLiabilities(30, accountId);
+    const liabilities30d = await LiabilityRepo.getUpcomingLiabilities(30, accountId, normalizedCompanyId);
     let committedLiabilities30dRaw = 0n;
     for (const item of liabilities30d) {
       committedLiabilities30dRaw += this.dynamicRecords.parseUsdcToRaw(item.amount_usdc.toFixed(6));
@@ -213,11 +217,16 @@ export class UnifiedAssetAggregatorService {
     const unencumberedLiquidCashRaw =
       liquidRaw > protectedReserveRaw ? liquidRaw - protectedReserveRaw : 0n;
 
-    // 5. Safe to Invest (from Dynamic Record 2)
+    // 5. Safe to Invest (from persisted per-account policy + Dynamic Record 2)
+    const excludeFromWaterfall = Boolean(
+      account.exclude_from_waterfall ?? accountPolicy?.exclude_from_waterfall_draws ?? false
+    );
+    const maxSweepLimit =
+      account.max_autonomous_sweep_usdc !== undefined && account.max_autonomous_sweep_usdc !== null
+        ? Number(account.max_autonomous_sweep_usdc)
+        : accountPolicy?.max_autonomous_sweep_limit;
     const isExcluded =
-      account.role === "PAYROLL" ||
-      accountPolicy?.exclude_from_waterfall_draws === true ||
-      (accountPolicy?.max_autonomous_sweep_limit !== undefined && accountPolicy.max_autonomous_sweep_limit <= 0);
+      excludeFromWaterfall || (maxSweepLimit !== undefined && maxSweepLimit <= 0);
 
     let safeToInvestRaw = 0n;
     if (!isExcluded) {
@@ -227,9 +236,9 @@ export class UnifiedAssetAggregatorService {
       const sweepThresholdRaw = protectedReserveRaw + hysteresisRaw;
       if (liquidRaw > sweepThresholdRaw) {
         const rawSafe = liquidRaw - sweepThresholdRaw;
-        if (accountPolicy?.max_autonomous_sweep_limit !== undefined) {
+        if (maxSweepLimit !== undefined) {
           const limitRaw = this.dynamicRecords.parseUsdcToRaw(
-            accountPolicy.max_autonomous_sweep_limit.toFixed(6)
+            maxSweepLimit.toFixed(6)
           );
           safeToInvestRaw = rawSafe > limitRaw ? limitRaw : rawSafe;
         } else {
@@ -238,7 +247,10 @@ export class UnifiedAssetAggregatorService {
       }
     }
 
-    const authorizedCategories = accountPolicy?.authorized_categories || [];
+    const authorizedCategories =
+      Array.isArray(account.authorized_categories) && account.authorized_categories.length > 0
+        ? account.authorized_categories
+        : accountPolicy?.authorized_categories || [];
 
     return {
       accountId: account.account_id,
@@ -266,7 +278,7 @@ export class UnifiedAssetAggregatorService {
       safeToInvestUsdc: this.dynamicRecords.formatRawToUsdc(safeToInvestRaw),
       safeToInvestRaw,
       isActive: account.is_active,
-      excludeFromWaterfall: account.role === "PAYROLL" || (accountPolicy?.exclude_from_waterfall_draws ?? false),
+      excludeFromWaterfall,
       authorizedCategories,
     };
   }
@@ -276,9 +288,13 @@ export class UnifiedAssetAggregatorService {
    * Produces the full company-wide balance sheet with Parallel Tripartite Balance verification.
    */
   public async aggregateCompanyAssets(
-    balanceOverrides?: BalanceOverrideMap
+    balanceOverrides?: BalanceOverrideMap,
+    companyId?: string
   ): Promise<CompanyUnifiedAssetDistribution> {
-    const allAccounts = await TreasuryAccountsRepo.getAllAccounts();
+    const normalizedCompanyId = typeof companyId === "string" && companyId.trim() ? companyId.trim() : undefined;
+    const allAccounts = normalizedCompanyId
+      ? await TreasuryAccountsRepo.getAccountsByCompany(normalizedCompanyId)
+      : await TreasuryAccountsRepo.getAllAccounts();
 
     const targetAccounts =
       balanceOverrides && Object.keys(balanceOverrides).length > 0
@@ -296,7 +312,7 @@ export class UnifiedAssetAggregatorService {
 
     for (const acc of targetAccounts) {
       const overrides = balanceOverrides?.[acc.account_id];
-      const dist = await this.getAccountAssetDistribution(acc.account_id, overrides);
+      const dist = await this.getAccountAssetDistribution(acc.account_id, overrides, normalizedCompanyId);
       distributions.push(dist);
 
       companyTotalNetWorthRaw += dist.totalEffectiveRaw;

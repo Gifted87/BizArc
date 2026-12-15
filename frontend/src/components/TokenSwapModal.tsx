@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useTreasury } from "../context/TreasuryContext";
 import { Button, Banner, Field, Select, UsdcInput, TextInput } from "../primitives";
 import { formatUsdc, isUsdc } from "../money";
@@ -9,8 +9,14 @@ export function TokenSwapModal({ onClose }: { onClose: () => void }) {
 
   const [fromAsset, setFromAsset] = useState<string>("USDT");
   const [toAsset, setToAsset] = useState<string>("USDC");
-  const [accountId, setAccountId] = useState<string>(accounts[0]?.accountId || "acc_treasury");
+  const [accountId, setAccountId] = useState<string>(accounts[0]?.accountId || "");
   const [amount, setAmount] = useState<string>("1000.000000");
+
+  useEffect(() => {
+    if (!accountId && accounts[0]?.accountId) {
+      setAccountId(accounts[0].accountId);
+    }
+  }, [accounts, accountId]);
 
   const [quote, setQuote] = useState<{
     estimatedOutputUsdc: string;
@@ -34,9 +40,10 @@ export function TokenSwapModal({ onClose }: { onClose: () => void }) {
         throw new Error("Enter a valid swap amount.");
       }
       const res = await treasuryApi.estimateSwap({
+        fromChain: "Arc",
         fromToken: fromAsset,
         toToken: toAsset,
-        amount: parseFloat(amount),
+        amount,
       });
 
       if (!res.success) {

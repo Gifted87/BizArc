@@ -225,6 +225,7 @@ export class LiabilityDisbursalStateMachine {
       // 7. Ledger Witnessing: Record Journal Voucher and Audit Log
       await this.witnessAgent.recordSettlementVoucher("SESSION_DISBURSAL", {
         accountId: liability.account_id,
+        companyId: liability.company_id || account.company_id || "default_org",
         documentRef: liability.title,
         debitAccount: "5000_OPEX_VENDOR",
         creditAccount: "1000_TREASURY_USDC",

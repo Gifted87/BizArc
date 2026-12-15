@@ -15,6 +15,8 @@ import { TreasuryStateMachineOrchestrator } from "../orchestration/treasuryState
 import { TreasuryAccountsRepo } from "../database/repos/treasuryAccountsRepo.js";
 import { BalanceMutationEvent } from "../services/treasurySentinelService.js";
 import { AccountFundingService } from "../services/accountFundingService.js";
+import { SwarmCoordinator } from "../agents/swarmCoordinator.js";
+import { getLlmRuntimeConfig, LlmRuntimeConfig } from "../llm/llmEngine.js";
 
 export interface TreasuryDaemonOptions {
   httpPort?: number;
@@ -23,19 +25,53 @@ export interface TreasuryDaemonOptions {
   schedulerIntervalMs?: number;
 }
 
+export interface TreasuryDaemonStatus {
+  isRunning: boolean;
+  startedAt: string | null;
+  uptimeMs: number;
+  httpPort: number;
+  scheduler: {
+    enabled: boolean;
+    running: boolean;
+    intervalMs: number;
+    lastTickAt: string | null;
+  };
+  blockchainListener: {
+    enabled: boolean;
+    active: boolean;
+  };
+  llm: LlmRuntimeConfig;
+}
+
 export class TreasuryDaemon {
   public readonly orchestrator: TreasuryStateMachineOrchestrator;
+  public readonly swarm: SwarmCoordinator;
   public readonly httpServer: SystemHttpServer;
   public readonly arcListener?: ArcEventListener;
   public readonly scheduler?: AutonomousSchedulerService;
   public readonly accountFundingService: AccountFundingService;
   private isRunning = false;
+  private startedAt: string | null = null;
+  private startedAtMs: number | null = null;
+  private actualHttpPort: number;
+  private lastTickAt: string | null = null;
 
   constructor(options?: TreasuryDaemonOptions) {
+    this.actualHttpPort = options?.httpPort ?? 3000;
     this.orchestrator = new TreasuryStateMachineOrchestrator();
-    this.httpServer = new SystemHttpServer(this.orchestrator, options?.httpPort ?? 3000);
+    this.swarm = new SwarmCoordinator();
+    this.httpServer = new SystemHttpServer(this.orchestrator, this.actualHttpPort);
     this.accountFundingService = new AccountFundingService({
       dynamicRecords: (this.orchestrator as any).dynamicRecords,
+    });
+
+    // Inject daemon and swarm into SystemHttpServer for runtime control & interactive agent endpoints
+    (this.httpServer as any).setDaemon?.(this);
+    (this.httpServer as any).setSwarm?.(this.swarm);
+
+    // Forward live swarm agent events (thinking, tool_call, tool_result, response, error) over SSE
+    this.swarm.setEventCallback((event) => {
+      (this.httpServer as any).broadcastSse?.(event.type, event, event.companyId);
     });
 
     if (options?.enableBlockchainListener !== false) {
@@ -45,9 +81,9 @@ export class TreasuryDaemon {
     if (options?.enableScheduler !== false) {
       this.scheduler = new AutonomousSchedulerService({
         pollingIntervalMs: options?.schedulerIntervalMs ?? 60000,
-        disbursalRouter: (this.orchestrator.disbursalMachine as any).disbursalRouter,
         dynamicRecords: (this.orchestrator as any).dynamicRecords,
         treasurySentinel: (this.orchestrator.yieldMachine as any).sentinelService,
+        swarmCoordinator: this.swarm,
       });
     }
   }
@@ -64,6 +100,7 @@ export class TreasuryDaemon {
 
     // 1. Start Physical HTTP Server
     const actualPort = await this.httpServer.start();
+    this.actualHttpPort = actualPort;
 
     // 2. Start Physical Arc L1 Blockchain Event Listener
     if (this.arcListener) {
@@ -122,9 +159,93 @@ export class TreasuryDaemon {
     }
 
     this.isRunning = true;
+    this.startedAtMs = Date.now();
+    this.startedAt = new Date(this.startedAtMs).toISOString();
     console.log("[TreasuryDaemon] All 5 Reactive State Machines are active and bound to physical triggers.");
 
     return { httpPort: actualPort, status: "RUNNING" };
+  }
+
+  /**
+   * Returns current runtime status of the daemon, scheduler, blockchain listener, and LLM engine.
+   */
+  public getStatus(): TreasuryDaemonStatus {
+    const schedStatus = this.scheduler?.getStatus();
+    return {
+      isRunning: this.isRunning,
+      startedAt: this.startedAt,
+      uptimeMs: this.isRunning && this.startedAtMs !== null ? Date.now() - this.startedAtMs : 0,
+      httpPort: this.actualHttpPort,
+      scheduler: {
+        enabled: Boolean(this.scheduler),
+        running: schedStatus?.isRunning ?? false,
+        intervalMs: schedStatus?.pollingIntervalMs ?? 0,
+        lastTickAt: this.lastTickAt,
+      },
+      blockchainListener: {
+        enabled: Boolean(this.arcListener),
+        active: this.arcListener?.isActive() ?? false,
+      },
+      llm: getLlmRuntimeConfig(),
+    };
+  }
+
+  /**
+   * Starts or stops the autonomous background scheduler and returns the updated scheduler state.
+   */
+  public toggleScheduler(enabled?: boolean): {
+    enabled: boolean;
+    running: boolean;
+    intervalMs: number;
+    lastTickAt: string | null;
+  } {
+    if (!this.scheduler) {
+      return {
+        enabled: false,
+        running: false,
+        intervalMs: 0,
+        lastTickAt: this.lastTickAt,
+      };
+    }
+
+    const currentRunning = this.scheduler.getStatus().isRunning;
+    const targetRunning = enabled !== undefined ? enabled : !currentRunning;
+
+    if (targetRunning && !currentRunning) {
+      this.scheduler.start();
+    } else if (!targetRunning && currentRunning) {
+      this.scheduler.stop();
+    }
+
+    const updated = this.scheduler.getStatus();
+    return {
+      enabled: true,
+      running: updated.isRunning,
+      intervalMs: updated.pollingIntervalMs,
+      lastTickAt: this.lastTickAt,
+    };
+  }
+
+  /**
+   * Triggers an immediate autonomous scheduler tick and records the execution timestamp.
+   */
+  public async runSchedulerTickNow(): Promise<{
+    executedAt: string;
+    polledJobs: number;
+    discoveredLiabilities: number;
+    settledDisbursals: number;
+  }> {
+    if (!this.scheduler) {
+      throw new Error("Autonomous scheduler is not enabled on this daemon.");
+    }
+
+    const result = await this.scheduler.tick();
+    const executedAt = new Date().toISOString();
+    this.lastTickAt = executedAt;
+    return {
+      executedAt,
+      ...result,
+    };
   }
 
   /**
@@ -143,6 +264,8 @@ export class TreasuryDaemon {
 
     await this.httpServer.stop();
     this.isRunning = false;
+    this.startedAt = null;
+    this.startedAtMs = null;
     console.log("[TreasuryDaemon] Treasury Daemon stopped cleanly.");
   }
 }

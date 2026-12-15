@@ -29,7 +29,20 @@
 
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { keccak256, stringToHex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { ArcTransactionExecutor } from "../foundation/wallets/arcTransactionExecutor.js";
+import { ARC_CONSTANTS } from "../foundation/arc/constants.js";
+import { USDC_ABI } from "../foundation/usdc/usdcAbi.js";
+import { encryptSecret, decryptSecret } from "../security/secretCipher.js";
+import { verifyTotpCode } from "../security/totp.js";
 import { TreasuryStateMachineOrchestrator } from "../orchestration/treasuryStateMachineOrchestrator.js";
+import type { TreasuryDaemon } from "../daemon/treasuryDaemon.js";
+import type { SwarmCoordinator } from "../agents/swarmCoordinator.js";
+import { WebhookHandler } from "../foundation/events/webhookHandler.js";
+import { dispatchDomainRoutes, type RouteContext } from "./routes/index.js";
 import { TokenSwapService } from "../services/tokenSwapService.js";
 import { FiatFundingService } from "../services/fiatFundingService.js";
 import { LiabilitySettingsService } from "../services/liabilitySettingsService.js";
@@ -48,11 +61,11 @@ import { VendorMasterRepo } from "../database/repos/vendorMasterRepo.js";
 import { VendorBankRepo } from "../database/repos/vendorBankRepo.js";
 import { VendorLifecycleService } from "../services/vendorLifecycleService.js";
 import { RecurringLiabilityService } from "../services/recurringLiabilityService.js";
-import { PermissionRequestRepo } from "../database/repos/permissionRequestRepo.js";
+import { PermissionRequestRepo, type PermissionRequestRecord } from "../database/repos/permissionRequestRepo.js";
 import { MasterJournalRepo } from "../database/repos/masterJournalRepo.js";
 import { AuditLogRepo } from "../database/repos/auditLogRepo.js";
 import { WizardSessionRepo } from "../database/repos/wizardSessionRepo.js";
-import { AuthorizationGate } from "../security/authorizationGate.js";
+import { AuthorizationGate, DEFAULT_ADMIN_PRIVATE_KEY } from "../security/authorizationGate.js";
 import { ErpSyncRepo } from "../database/repos/erpSyncRepo.js";
 import { TenantOAuthRepo } from "../database/repos/tenantOAuthRepo.js";
 import { McpAppConnector } from "../connectors/mcpAppConnector.js";
@@ -73,11 +86,25 @@ import { LiabilityRadarService } from "../services/liabilityRadarService.js";
 import { DisbursalRouterService } from "../services/disbursalRouterService.js";
 import { UnifiedAssetAggregatorService, DataFeedError } from "../services/unifiedAssetAggregatorService.js";
 import { PredictiveRefunderService } from "../services/predictiveRefunderService.js";
-import { TokenSwapRepo } from "../database/repos/tokenSwapRepo.js";
 import { RecurringProposalRepo } from "../database/repos/recurringProposalRepo.js";
 import { IntakeDiscoveryAgent } from "../services/intakeDiscoveryAgent.js";
 
 export const DEFAULT_API_KEY = "bizarc_auth_token_live_2026";
+
+const READ_ONLY_ROLES = new Set(["AUDITOR_VIEWER", "AUDITOR", "VIEWER"]);
+const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const ALLOWED_MUTATION_ROLES = new Set([
+  "OWNER",
+  "CFO",
+  "ADMIN",
+  "TREASURY_OFFICER",
+  "AP_SPECIALIST",
+  "MASTER_ADMIN",
+  "OPERATOR",
+  "APPROVER",
+  "API_SERVICE",
+]);
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 export interface SessionInfo {
   token: string;
@@ -118,8 +145,16 @@ export class SystemHttpServer {
   private disbursalRouterService: DisbursalRouterService;
   private unifiedAssetAggregatorService: UnifiedAssetAggregatorService;
   private predictiveRefunderService: PredictiveRefunderService;
-  private sseClients: Set<ServerResponse> = new Set();
+  private daemon?: TreasuryDaemon;
+  private swarm?: SwarmCoordinator;
+  private sseClients: Set<{ res: ServerResponse; companyId?: string }> = new Set();
   private siweNonces: Map<string, { nonce: string; issuedAt: number; message: string }> = new Map();
+  private oauthStates: Map<string, { companyId: string; provider: string; expiresAt: number }> = new Map();
+  private readonly oauthStateSecret: string =
+    process.env.OAUTH_STATE_SECRET ||
+    process.env.BIZARC_API_KEY ||
+    process.env.ADMIN_API_KEY ||
+    crypto.randomBytes(32).toString("hex");
   private sessions: Map<string, SessionInfo> = new Map();
   private discoveryJobs: Map<string, {
     jobId: string;
@@ -134,8 +169,14 @@ export class SystemHttpServer {
   private port: number;
   private isListening = false;
 
-  constructor(orchestrator?: TreasuryStateMachineOrchestrator, port = 3000) {
+  constructor(
+    orchestrator?: TreasuryStateMachineOrchestrator,
+    port = 3000,
+    options?: { daemon?: TreasuryDaemon; swarm?: SwarmCoordinator }
+  ) {
     this.orchestrator = orchestrator ?? new TreasuryStateMachineOrchestrator();
+    this.daemon = options?.daemon;
+    this.swarm = options?.swarm;
     this.swapService = new TokenSwapService();
     this.fiatFundingService = new FiatFundingService();
     this.liabilitySettingsService = new LiabilitySettingsService();
@@ -155,15 +196,61 @@ export class SystemHttpServer {
     this.port = port;
   }
 
-  public broadcastSseEvent(eventType: string, data: any) {
-    const payload = `event: ${eventType}\ndata: ${JSON.stringify(data, (_key, value) => (typeof value === "bigint" ? value.toString() : value))}\n\n`;
-    for (const client of this.sseClients) {
-      try {
-        client.write(payload);
-      } catch {
-        this.sseClients.delete(client);
-      }
+  public setDaemon(daemon: TreasuryDaemon): void {
+    this.daemon = daemon;
+  }
+
+  public getDaemon(): TreasuryDaemon | undefined {
+    return this.daemon;
+  }
+
+  public setSwarm(swarm: SwarmCoordinator): void {
+    this.swarm = swarm;
+  }
+
+  public getSwarm(): SwarmCoordinator | undefined {
+    return this.swarm;
+  }
+
+  public broadcastSse(event: string, data: any, companyId?: string): void {
+    this.broadcastSseEvent(event, data, companyId);
+  }
+
+  public broadcastSseEvent(eventType: string, data: any, companyId?: string): void {
+    const targetCompanyId = companyId ?? data?.companyId ?? data?.company_id;
+    const SYSTEM_LEVEL_EVENTS = new Set([
+      "SYSTEM_HEARTBEAT",
+      "CIRCUIT_BREAKER",
+      "CIRCUIT_BREAKER_TRIPPED",
+      "CIRCUIT_BREAKER_DISARMED",
+      "circuit_breaker:tripped",
+      "circuit_breaker:disarmed",
+    ]);
+
+    if (!targetCompanyId && !SYSTEM_LEVEL_EVENTS.has(eventType)) {
+      console.warn(
+        `[SystemHttpServer] Dropping unscoped non-system SSE broadcast for event '${eventType}' to prevent cross-tenant leakage.`
+      );
+      return;
     }
+
+    const serializedData = JSON.stringify(data, (_key, value) => (typeof value === "bigint" ? value.toString() : value));
+    const payload = `event: ${eventType}\ndata: ${serializedData}\n\n`;
+
+    const deliver = (msg: string) => {
+      for (const client of this.sseClients) {
+        if (targetCompanyId && (!client.companyId || client.companyId !== targetCompanyId)) {
+          continue;
+        }
+        try {
+          client.res.write(msg);
+        } catch {
+          this.sseClients.delete(client);
+        }
+      }
+    };
+
+    deliver(payload);
 
     // Mirror uppercase/lowercase and semantic event aliases
     const aliasMap: Record<string, string> = {
@@ -177,14 +264,7 @@ export class SystemHttpServer {
     };
     const mapped = aliasMap[eventType];
     if (mapped) {
-      const aliasPayload = `event: ${mapped}\ndata: ${JSON.stringify(data, (_key, value) => (typeof value === "bigint" ? value.toString() : value))}\n\n`;
-      for (const client of this.sseClients) {
-        try {
-          client.write(aliasPayload);
-        } catch {
-          this.sseClients.delete(client);
-        }
-      }
+      deliver(`event: ${mapped}\ndata: ${serializedData}\n\n`);
     }
   }
 
@@ -197,6 +277,99 @@ export class SystemHttpServer {
       throw new Error(`INVALID_DECIMAL: ${fieldName} must be a valid non-negative decimal string with up to 6 decimal places.`);
     }
     return str;
+  }
+
+  /**
+   * Deterministically builds the EIP-712 signing typedData for an SPRS request
+   * so GET /api/sprs/:id/signing-payload and POST /api/sprs/:id/decision always
+   * produce the exact same EIP-712 digest (both DisbursalApproval and ActionAuthorization).
+   */
+  public async buildSprsSigningTypedData(
+    sprs: PermissionRequestRecord,
+    companyId?: string
+  ): Promise<any> {
+    const actionType = String(sprs.action_type || sprs.payload?.actionType || "DISBURSAL");
+    const upperAction = actionType.toUpperCase();
+    const isDisbursalVaultAction =
+      upperAction.includes("DISBURS") ||
+      upperAction.includes("PAYMENT") ||
+      sprs.payload?.rail === "DISBURSAL_VAULT";
+
+    let vendorAddress: string | undefined =
+      sprs.payload?.vendorAddress ||
+      sprs.payload?.vendor ||
+      sprs.payload?.payoutAddress ||
+      sprs.payload?.recipientAddress ||
+      sprs.payload?.recipient ||
+      sprs.payload?.intent?.payoutAddress ||
+      sprs.payload?.intent?.recipientAddress ||
+      sprs.payload?.counterparty_address;
+
+    if (isDisbursalVaultAction && (!vendorAddress || !/^0x[0-9a-fA-F]{40}$/.test(vendorAddress))) {
+      const vendorId = sprs.payload?.vendorId || sprs.payload?.intent?.vendorId;
+      if (vendorId) {
+        const vendorRecord = await VendorMasterRepo.getVendorById(
+          vendorId,
+          companyId || sprs.company_id
+        ).catch(() => null);
+        if (vendorRecord?.verified_payout_address) {
+          vendorAddress = vendorRecord.verified_payout_address;
+        }
+      }
+    }
+
+    const nonce = BigInt(sprs.payload?.nonce ?? 0);
+    const deadline = BigInt(
+      sprs.payload?.deadline ??
+        Math.floor(new Date(sprs.created_at || Date.now()).getTime() / 1000) + 86400
+    );
+    const amountUsdcFixed = Number(sprs.amount_usdc || 0).toFixed(6);
+
+    if (isDisbursalVaultAction && vendorAddress && /^0x[0-9a-fA-F]{40}$/.test(vendorAddress)) {
+      const rawIdem = sprs.payload?.idempotencyKey;
+      const idempotencyKey: `0x${string}` =
+        typeof rawIdem === "string" && /^0x[0-9a-fA-F]{64}$/.test(rawIdem)
+          ? (rawIdem as `0x${string}`)
+          : keccak256(
+              stringToHex(
+                String(
+                  rawIdem ||
+                    sprs.payload?.invoiceId ||
+                    sprs.payload?.liabilityId ||
+                    sprs.request_id
+                )
+              )
+            );
+
+      return AuthorizationGate.getDisbursalApprovalTypedData(
+        {
+          permissionRequestId: sprs.request_id,
+          vendor: vendorAddress as `0x${string}`,
+          amount: this.dynamicRecords.parseUsdcToRaw(amountUsdcFixed),
+          idempotencyKey,
+          nonce,
+          deadline,
+        },
+        5042002,
+        (process.env.DISBURSAL_VAULT_ADDRESS ||
+          process.env.BIZARC_DISBURSAL_VAULT_ADDRESS) as `0x${string}` | undefined,
+        { jsonSafe: true }
+      );
+    }
+
+    return AuthorizationGate.getIntentAuthorizationTypedData(
+      {
+        permissionRequestId: sprs.request_id,
+        actionType,
+        accountId: sprs.payload?.accountId || sprs.payload?.intent?.primaryAccountId || "acc_primary",
+        amountUsdc: amountUsdcFixed,
+        nonce,
+        deadline,
+      },
+      5042002,
+      undefined,
+      { jsonSafe: true }
+    );
   }
 
   public getOrchestrator(): TreasuryStateMachineOrchestrator {
@@ -238,22 +411,388 @@ export class SystemHttpServer {
     });
   }
 
-  private async parseBody(req: IncomingMessage): Promise<any> {
+  private async parseRawAndJsonBody(req: IncomingMessage): Promise<{ rawBody: string; body: any }> {
     return new Promise((resolve, reject) => {
       let data = "";
       req.on("data", (chunk) => {
         data += chunk;
       });
       req.on("end", () => {
-        if (!data) return resolve({});
+        if (!data) return resolve({ rawBody: "", body: {} });
         try {
-          resolve(JSON.parse(data));
-        } catch (e) {
+          resolve({ rawBody: data, body: JSON.parse(data) });
+        } catch {
           reject(new Error("INVALID_JSON_BODY"));
         }
       });
       req.on("error", (err) => reject(err));
     });
+  }
+
+  private async parseBody(req: IncomingMessage): Promise<any> {
+    const { body } = await this.parseRawAndJsonBody(req);
+    return body;
+  }
+
+  /**
+   * Verifies incoming external webhook requests via:
+   * 1. Valid Bearer / API key auth (for internal testing / simulation), OR
+   * 2. Circle RSA/SHA256 signature via WebhookHandler.verifyCircleSignature, OR
+   * 3. HMAC-SHA256 signature (x-webhook-signature / x-hub-signature-256 / x-bizarc-signature).
+   */
+  private async verifyWebhookRequest(
+    req: IncomingMessage,
+    rawBody: string,
+    kind: "circle" | "bank" | "ingest"
+  ): Promise<{ verified: boolean; auth?: AuthContext; method?: string; error?: string }> {
+    // 1. Allow internal testing / simulation via standard Bearer / x-api-key auth
+    const auth = await this.authenticate(req);
+    if (auth.authenticated) {
+      return { verified: true, auth, method: "BEARER" };
+    }
+
+    // 2. Circle RSA/SHA256 signature verification
+    const circleSig = (req.headers["x-circle-signature"] || req.headers["circle-signature"]) as string | undefined;
+    const circleKeyId = (req.headers["x-circle-key-id"] || req.headers["circle-key-id"]) as string | undefined;
+    if (circleSig) {
+      const publicKeyPem = process.env.CIRCLE_WEBHOOK_PUBLIC_KEY;
+      if (
+        publicKeyPem &&
+        WebhookHandler.verifyCircleSignature({
+          rawBody,
+          signatureHeader: circleSig,
+          keyIdHeader: circleKeyId,
+          publicKeyPem,
+        })
+      ) {
+        return { verified: true, method: "CIRCLE_RSA_SIGNATURE" };
+      }
+
+      // Also allow HMAC-SHA256 using CIRCLE_WEBHOOK_SECRET if configured
+      const circleSecret = process.env.CIRCLE_WEBHOOK_SECRET || process.env.WEBHOOK_SECRET;
+      if (circleSecret && this.verifyHmacSignature(rawBody, circleSig, circleSecret)) {
+        return { verified: true, method: "CIRCLE_HMAC_SIGNATURE" };
+      }
+
+      return {
+        verified: false,
+        error: "Invalid Circle webhook cryptographic signature.",
+      };
+    }
+
+    // 3. Generic HMAC-SHA256 signature verification (bank / ERP / inbound invoice webhooks)
+    const hmacHeader = (
+      req.headers["x-webhook-signature"] ||
+      req.headers["x-hub-signature-256"] ||
+      req.headers["x-bizarc-signature"]
+    ) as string | undefined;
+
+    if (hmacHeader) {
+      const secret =
+        (kind === "bank" ? process.env.BANK_WEBHOOK_SECRET : undefined) ||
+        (kind === "ingest" ? process.env.INGEST_WEBHOOK_SECRET : undefined) ||
+        (kind === "circle" ? process.env.CIRCLE_WEBHOOK_SECRET : undefined) ||
+        process.env.WEBHOOK_SECRET;
+
+      if (!secret) {
+        return {
+          verified: false,
+          error: `Webhook HMAC secret is not configured for '${kind}' webhooks.`,
+        };
+      }
+
+      if (this.verifyHmacSignature(rawBody, hmacHeader, secret)) {
+        return { verified: true, method: "HMAC_SHA256" };
+      }
+
+      return {
+        verified: false,
+        error: "Invalid webhook HMAC-SHA256 signature.",
+      };
+    }
+
+    return {
+      verified: false,
+      error: "Webhook authentication required. Provide a valid cryptographic signature header (x-circle-signature or x-webhook-signature) or Bearer token.",
+    };
+  }
+
+  private verifyHmacSignature(rawBody: string, signatureHeader: string, secret: string): boolean {
+    if (!secret) return false;
+    try {
+      const provided = signatureHeader.trim().replace(/^sha256=/i, "");
+      const expectedHex = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+      const providedBuf = Buffer.from(provided, "utf8");
+      const expectedBuf = Buffer.from(expectedHex, "utf8");
+      if (providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+        return true;
+      }
+      const expectedB64 = crypto.createHmac("sha256", secret).update(rawBody).digest("base64");
+      const expectedB64Buf = Buffer.from(expectedB64, "utf8");
+      return providedBuf.length === expectedB64Buf.length && crypto.timingSafeEqual(providedBuf, expectedB64Buf);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Resolves and verifies tenant and treasury account ownership for external webhook ingress.
+   * - Authenticated callers cannot spoof an arbitrary companyId unless MASTER_ADMIN / system admin,
+   *   and any supplied accountId must exist and belong to the resolved tenant.
+   * - Signed (Circle RSA / HMAC-SHA256) webhooks must supply a valid accountId before mutating
+   *   balances or payouts; the account's canonical company_id becomes the authoritative tenant,
+   *   and any mismatched companyId in the payload/query is rejected.
+   */
+  private async resolveWebhookTenantAndAccount(
+    url: URL,
+    body: any,
+    verification: { verified: boolean; auth?: AuthContext; method?: string; error?: string },
+    options: { requireAccountId: boolean }
+  ): Promise<
+    | { ok: true; companyId: string | undefined; accountId?: string }
+    | { ok: false; status: number; error: string }
+  > {
+    const bodyCompanyId =
+      typeof body?.companyId === "string" && body.companyId.trim() ? body.companyId.trim() : undefined;
+    const dataCompanyId =
+      typeof body?.data?.companyId === "string" && body.data.companyId.trim() ? body.data.companyId.trim() : undefined;
+    const queryCompanyId = url.searchParams.get("companyId")?.trim() || undefined;
+
+    const providedCompanyIds = [bodyCompanyId, dataCompanyId, queryCompanyId].filter((v): v is string => Boolean(v));
+    if (new Set(providedCompanyIds).size > 1) {
+      return {
+        ok: false,
+        status: 400,
+        error: "VALIDATION_ERROR: Conflicting 'companyId' values supplied in webhook request.",
+      };
+    }
+    const requestedCompanyId = providedCompanyIds[0];
+
+    const rawBodyAccountId =
+      typeof body?.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : undefined;
+    const rawDataAccountId =
+      typeof body?.data?.accountId === "string" && body.data.accountId.trim() ? body.data.accountId.trim() : undefined;
+    if (rawBodyAccountId && rawDataAccountId && rawBodyAccountId !== rawDataAccountId) {
+      return {
+        ok: false,
+        status: 400,
+        error: "VALIDATION_ERROR: Conflicting 'accountId' and 'data.accountId' values supplied in webhook request.",
+      };
+    }
+    const accountId = rawBodyAccountId || rawDataAccountId;
+
+    if (verification.auth?.authenticated) {
+      const activeId = verification.auth.tenant?.tenant_id || verification.auth.session?.companyId || "default_org";
+      const isSystemAdmin = verification.auth.role === "MASTER_ADMIN" || Boolean(verification.auth.user?.is_system_admin);
+
+      if (requestedCompanyId && requestedCompanyId !== activeId && !isSystemAdmin) {
+        return {
+          ok: false,
+          status: 403,
+          error: `FORBIDDEN_TENANT_ACCESS: Cross-tenant access to '${requestedCompanyId}' is forbidden.`,
+        };
+      }
+
+      const companyId = requestedCompanyId || activeId;
+
+      if (options.requireAccountId && !accountId) {
+        return {
+          ok: false,
+          status: 400,
+          error: "VALIDATION_ERROR: 'accountId' is required.",
+        };
+      }
+
+      if (accountId) {
+        const acc = await TreasuryAccountsRepo.getAccountById(accountId);
+        if (!acc) {
+          return {
+            ok: false,
+            status: 404,
+            error: `ACCOUNT_NOT_FOUND: Treasury account '${accountId}' does not exist.`,
+          };
+        }
+        const accountCompanyId = acc.company_id || "default_org";
+        if (accountCompanyId !== companyId) {
+          return {
+            ok: false,
+            status: 403,
+            error: `FORBIDDEN_ACCOUNT_ACCESS: Account '${accountId}' does not belong to tenant '${companyId}'.`,
+          };
+        }
+      }
+
+      return { ok: true, companyId, accountId };
+    }
+
+    if (options.requireAccountId && !accountId) {
+      return {
+        ok: false,
+        status: 400,
+        error: "VALIDATION_ERROR: 'accountId' is required for signed webhook reconciliation.",
+      };
+    }
+
+    if (accountId) {
+      const acc = await TreasuryAccountsRepo.getAccountById(accountId);
+      if (!acc) {
+        return {
+          ok: false,
+          status: 404,
+          error: `ACCOUNT_NOT_FOUND: Treasury account '${accountId}' does not exist.`,
+        };
+      }
+      const accountCompanyId = acc.company_id || "default_org";
+      if (requestedCompanyId && requestedCompanyId !== accountCompanyId) {
+        return {
+          ok: false,
+          status: 403,
+          error: `FORBIDDEN_TENANT_ACCESS: Webhook companyId '${requestedCompanyId}' does not match account '${accountId}' tenant.`,
+        };
+      }
+      return { ok: true, companyId: accountCompanyId, accountId };
+    }
+
+    return { ok: true, companyId: undefined, accountId: undefined };
+  }
+
+  /**
+   * Enforces API key scope restrictions when a request is authenticated via a scoped tenant API key.
+   */
+  private isApiKeyAuthorized(scopes: string[] | undefined, method: string, pathname: string): boolean {
+    if (!scopes || scopes.length === 0) return false;
+    const normalized = scopes.map((s) => s.trim().toLowerCase());
+
+    if (
+      normalized.includes("*") ||
+      normalized.includes("all") ||
+      normalized.includes("admin") ||
+      normalized.includes("admin:*")
+    ) {
+      return true;
+    }
+
+    // Allow self-introspection for any valid API key
+    if ((pathname === "/api/auth/me" || pathname === "/api/v1/auth/me" || pathname === "/api/auth/session") && method === "GET") {
+      return true;
+    }
+
+    const isRead = method === "GET" || method === "HEAD";
+    const action = isRead ? "read" : "write";
+
+    if (normalized.includes(`${action}:*`) || normalized.includes(action)) {
+      return true;
+    }
+
+    const domains = new Set<string>();
+    if (
+      pathname.startsWith("/api/treasury") ||
+      pathname.startsWith("/api/operational-state") ||
+      pathname.startsWith("/api/accounts") ||
+      pathname.startsWith("/api/yield") ||
+      pathname.startsWith("/api/swaps") ||
+      pathname.startsWith("/api/funding") ||
+      pathname.startsWith("/api/payments") ||
+      pathname.startsWith("/api/disbursal") ||
+      pathname.startsWith("/api/events")
+    ) {
+      domains.add("treasury");
+      if (pathname.startsWith("/api/accounts")) domains.add("accounts");
+      if (pathname.startsWith("/api/yield")) domains.add("yield");
+      if (pathname.startsWith("/api/swaps")) domains.add("swaps");
+      if (pathname.startsWith("/api/payments") || pathname.startsWith("/api/disbursal")) domains.add("payments");
+    } else if (
+      pathname.startsWith("/api/liabilities") ||
+      pathname.startsWith("/api/liability-proposals") ||
+      pathname.startsWith("/api/invoices")
+    ) {
+      domains.add("liabilities");
+    } else if (pathname.startsWith("/api/vendors")) {
+      domains.add("vendors");
+    } else if (pathname.startsWith("/api/rails")) {
+      domains.add("payments");
+      domains.add("rails");
+      domains.add("treasury");
+    } else if (
+      pathname.startsWith("/api/journal") ||
+      pathname.startsWith("/api/ledger") ||
+      pathname.startsWith("/api/audit") ||
+      pathname.startsWith("/api/notifications") ||
+      pathname.startsWith("/api/v1/notifications")
+    ) {
+      domains.add("journal");
+      domains.add("audit");
+      domains.add("ledger");
+      if (pathname.startsWith("/api/notifications") || pathname.startsWith("/api/v1/notifications")) {
+        domains.add("notifications");
+      }
+    } else if (pathname.startsWith("/api/sprs")) {
+      domains.add("sprs");
+    } else if (
+      pathname.startsWith("/api/governance") ||
+      pathname.startsWith("/api/policies") ||
+      pathname.startsWith("/api/contracts")
+    ) {
+      domains.add("governance");
+      domains.add("policies");
+      domains.add("contracts");
+    } else if (
+      pathname.startsWith("/api/swarm") ||
+      pathname.startsWith("/api/agents") ||
+      pathname.startsWith("/api/context") ||
+      pathname.startsWith("/api/memory") ||
+      pathname.startsWith("/api/orchestration") ||
+      pathname.startsWith("/api/llm")
+    ) {
+      domains.add("swarm");
+      domains.add("agents");
+      const seg = pathname.split("/")[2];
+      if (seg) domains.add(seg.toLowerCase());
+    } else if (
+      pathname.startsWith("/api/daemon") ||
+      pathname.startsWith("/api/wallets") ||
+      pathname.startsWith("/api/ops") ||
+      pathname.startsWith("/api/system")
+    ) {
+      domains.add("operations");
+      domains.add("ops");
+      const seg = pathname.split("/")[2];
+      if (seg) domains.add(seg.toLowerCase());
+    } else if (pathname.startsWith("/api/integrations")) {
+      domains.add("integrations");
+    } else if (pathname.startsWith("/api/onboarding")) {
+      domains.add("onboarding");
+    } else if (
+      pathname.startsWith("/api/team") ||
+      pathname.startsWith("/api/teams") ||
+      pathname.startsWith("/api/v1/team") ||
+      pathname.startsWith("/api/v1/teams") ||
+      pathname.startsWith("/api/tenants") ||
+      pathname.startsWith("/api/v1/tenants") ||
+      pathname.startsWith("/api/company") ||
+      pathname.startsWith("/api/api-keys") ||
+      pathname.startsWith("/api/v1/settings")
+    ) {
+      domains.add("team");
+      domains.add("settings");
+    } else {
+      // Modular domain routes (e.g. /api/agents, /api/daemon, etc.)
+      const seg = pathname.split("/")[2];
+      if (seg) domains.add(seg.toLowerCase());
+    }
+
+    for (const domain of domains) {
+      if (
+        normalized.includes(`${action}:${domain}`) ||
+        normalized.includes(`${domain}:${action}`) ||
+        normalized.includes(`${domain}:*`) ||
+        normalized.includes(domain)
+      ) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   /**
@@ -299,25 +838,108 @@ export class SystemHttpServer {
     res.end(serialized);
   }
 
-  /**
+  private generateOAuthState(companyId: string, provider: string): string {
+    const now = Date.now();
+    // Prune expired state nonces opportunistically
+    for (const [key, entry] of this.oauthStates.entries()) {
+      if (entry.expiresAt <= now) {
+        this.oauthStates.delete(key);
+      }
+    }
+    const nonce = crypto.randomBytes(16).toString("hex");
+    const expiresAt = now + OAUTH_STATE_TTL_MS;
+    const normalizedProvider = String(provider || "GOOGLE_WORKSPACE").trim().toUpperCase();
+    this.oauthStates.set(nonce, { companyId, provider: normalizedProvider, expiresAt });
+
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ companyId, provider: normalizedProvider, nonce, exp: expiresAt }),
+      "utf8"
+    ).toString("base64url");
+    const sig = crypto
+      .createHmac("sha256", this.oauthStateSecret)
+      .update(payloadB64)
+      .digest("base64url");
+    return `${payloadB64}.${sig}`;
+  }
+
+  private verifyOAuthState(state: string): {
+    valid: boolean;
+    companyId?: string;
+    provider?: string;
+    error?: string;
+  } {
+    if (!state || typeof state !== "string") {
+      return { valid: false, error: "Missing OAuth state parameter." };
+    }
+    const dotIdx = state.indexOf(".");
+    if (dotIdx <= 0 || dotIdx === state.length - 1) {
+      return { valid: false, error: "Malformed OAuth state token." };
+    }
+    const payloadB64 = state.slice(0, dotIdx);
+    const providedSig = state.slice(dotIdx + 1);
+    const expectedSig = crypto
+      .createHmac("sha256", this.oauthStateSecret)
+      .update(payloadB64)
+      .digest("base64url");
+
+    const providedBuf = Buffer.from(providedSig, "utf8");
+    const expectedBuf = Buffer.from(expectedSig, "utf8");
+    if (
+      providedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(providedBuf, expectedBuf)
+    ) {
+      return { valid: false, error: "Invalid OAuth state signature." };
+    }
+
+    let parsed: { companyId?: string; provider?: string; nonce?: string; exp?: number };
+    try {
+      parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    } catch {
+      return { valid: false, error: "Corrupted OAuth state payload." };
+    }
+
+    if (!parsed.companyId || !parsed.nonce || typeof parsed.exp !== "number") {
+      return { valid: false, error: "Incomplete OAuth state payload." };
+    }
+    if (parsed.exp <= Date.now()) {
+      this.oauthStates.delete(parsed.nonce);
+      return { valid: false, error: "OAuth state token has expired." };
+    }
+
+    const stored = this.oauthStates.get(parsed.nonce);
+    if (!stored || stored.expiresAt <= Date.now() || stored.companyId !== parsed.companyId) {
+      this.oauthStates.delete(parsed.nonce);
+      return { valid: false, error: "OAuth state nonce is invalid, expired, or already consumed." };
+    }
+
+    // Consume nonce (single-use)
+    this.oauthStates.delete(parsed.nonce);
+    return {
+      valid: true,
+      companyId: stored.companyId,
+      provider: stored.provider,
+    };
+  }
+
   /**
    * Ingress Authentication Gatekeeper:
    * Validates Scoped Tenant API Keys, Persistent Database User Sessions, Master API Key,
    * or legacy in-memory sessions against configured credentials.
    */
-  private async authenticate(req: IncomingMessage): Promise<AuthContext> {
+  private async authenticate(req: IncomingMessage, overrideToken?: string): Promise<AuthContext> {
+    const isProduction = process.env.NODE_ENV === "production";
     const configuredKey =
       process.env.BIZARC_API_KEY ||
       process.env.ADMIN_API_KEY ||
-      DEFAULT_API_KEY;
+      (isProduction ? undefined : DEFAULT_API_KEY);
 
     const authHeader = req.headers.authorization;
     const apiKeyHeader = req.headers["x-api-key"] as string | undefined;
 
-    let token: string | undefined;
-    if (authHeader && authHeader.startsWith("Bearer ")) {
+    let token: string | undefined = overrideToken?.trim() || undefined;
+    if (!token && authHeader && authHeader.startsWith("Bearer ")) {
       token = authHeader.slice(7).trim();
-    } else if (apiKeyHeader) {
+    } else if (!token && apiKeyHeader) {
       token = apiKeyHeader.trim();
     }
 
@@ -373,8 +995,8 @@ export class SystemHttpServer {
       }
     }
 
-    // 3. Legacy master API key verification
-    if (token === configuredKey) {
+    // 3. Legacy master API key verification (DEFAULT_API_KEY strictly rejected in production)
+    if (configuredKey && !(isProduction && token === DEFAULT_API_KEY) && token === configuredKey) {
       return {
         authenticated: true,
         role: "MASTER_ADMIN",
@@ -450,8 +1072,29 @@ export class SystemHttpServer {
       });
     }
 
-    // Real-Time Push Stream: Server-Sent Events (SSE)
+    // Real-Time Push Stream: Server-Sent Events (SSE) — Authenticated & Tenant-Scoped
     if ((pathname === "/api/events" || pathname === "/api/v1/events") && method === "GET") {
+      const queryToken = url.searchParams.get("token") || undefined;
+      const sseAuth = await this.authenticate(req, queryToken);
+
+      if (!sseAuth.authenticated && process.env.ALLOW_PUBLIC_SSE !== "true") {
+        return this.sendJson(req, res, 401, {
+          error: "UNAUTHORIZED",
+          message: sseAuth.error || "Authentication required for SSE stream. Provide ?token=<token> or Authorization header.",
+        });
+      }
+
+      let clientCompanyId: string | undefined;
+      if (sseAuth.authenticated) {
+        if (sseAuth.role === "MASTER_ADMIN" || sseAuth.user?.is_system_admin) {
+          clientCompanyId = url.searchParams.get("companyId") || undefined;
+        } else {
+          clientCompanyId = sseAuth.tenant?.tenant_id || sseAuth.session?.companyId || "default_org";
+        }
+      } else {
+        clientCompanyId = url.searchParams.get("companyId") || undefined;
+      }
+
       const allowedOrigin = this.getAllowedOrigin(req);
       const headers: Record<string, string> = {
         "Content-Type": "text/event-stream",
@@ -464,52 +1107,64 @@ export class SystemHttpServer {
         headers["Access-Control-Allow-Credentials"] = "true";
       }
       res.writeHead(200, headers);
-      res.write(`event: connected\ndata: ${JSON.stringify({ message: "Connected to BizArc Realtime Stream", timestamp: Date.now() })}\n\n`);
-      this.sseClients.add(res);
+      res.write(
+        `event: connected\ndata: ${JSON.stringify({
+          message: "Connected to BizArc Realtime Stream",
+          companyId: clientCompanyId ?? "*",
+          timestamp: Date.now(),
+        })}\n\n`
+      );
+      const client = { res, companyId: clientCompanyId };
+      this.sseClients.add(client);
 
       req.on("close", () => {
-        this.sseClients.delete(res);
+        this.sseClients.delete(client);
       });
       return;
     }
 
-    // System Network Configuration
-    if ((pathname === "/api/system/network" || pathname === "/api/v1/system/network") && method === "GET") {
-      return this.sendJson(req, res, 200, {
-        name: "Arc Testnet",
-        chainId: 5042002,
-        rpcUrl: process.env.ARC_RPC_URL || "https://rpc.testnet.arc.network",
-        explorerUrl: "https://explorer.testnet.arc.network",
-        usdcPredeploy: "0x3600000000000000000000000000000000000000",
-      });
-    }
+    // Legacy /api/system/network handler removed so opsRoutes.ts serves live latency diagnostics
 
     // Authorized Approver Addresses
     if ((pathname === "/api/approvers" || pathname === "/api/v1/approvers") && method === "GET") {
-      const addresses = AuthorizationGate.getAuthorizedAdminAddresses();
+      const defaultDevAddress = privateKeyToAccount(DEFAULT_ADMIN_PRIVATE_KEY).address.toLowerCase();
+      const rawAddresses = AuthorizationGate.getAuthorizedAdminAddresses();
+      const normalizedAddresses = Array.from(
+        new Set(
+          rawAddresses.map((entry) => {
+            const trimmed = entry.trim();
+            if (trimmed.startsWith("0x") && trimmed.length === 66) {
+              try {
+                return privateKeyToAccount(trimmed as `0x${string}`).address.toLowerCase();
+              } catch {
+                return trimmed.toLowerCase();
+              }
+            }
+            return trimmed.toLowerCase();
+          })
+        )
+      );
       return this.sendJson(
         req,
         res,
         200,
-        addresses.map((addr) => ({
+        normalizedAddresses.map((addr) => ({
           address: addr,
-          label:
-            addr === "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-              ? "Default Approver (Development)"
-              : "Enterprise Signer",
+          label: addr === defaultDevAddress ? "Default Approver (Development)" : "Enterprise Signer",
           isCurrentSigner: true,
         }))
       );
     }
 
-    // Role-Permission Matrix
+    // Role-Permission Matrix (aligned with real DB roles)
     if ((pathname === "/api/team/roles" || pathname === "/api/v1/teams/roles") && method === "GET") {
       return this.sendJson(req, res, 200, [
-        { role: "OWNER", description: "Full organization ownership, signer, and governance.", permissions: ["*"] },
-        { role: "CFO", description: "Financial executive, authorized EIP-712 signer on SPRS.", permissions: ["treasury:*", "sprs:sign", "accounts:*", "liabilities:*"] },
-        { role: "ADMIN", description: "Operational administrator, member and settings management.", permissions: ["team:*", "settings:*", "vendors:*"] },
-        { role: "OPERATOR", description: "Propose payments and initiate liability scheduling.", permissions: ["liabilities:create", "payments:propose"] },
-        { role: "VIEWER", description: "Read-only access to treasury balances, journal, and audits.", permissions: ["read:*"] }
+        { role: "OWNER", description: "Full organization ownership, signer, team management, and governance.", permissions: TenantMembershipRepo.ROLE_PERMISSIONS.OWNER },
+        { role: "CFO", description: "Financial executive, authorized EIP-712 signer on SPRS and policy governance.", permissions: TenantMembershipRepo.ROLE_PERMISSIONS.CFO },
+        { role: "TREASURY_OFFICER", description: "Treasury operations, account management, yield sweeps, and liabilities.", permissions: TenantMembershipRepo.ROLE_PERMISSIONS.TREASURY_OFFICER },
+        { role: "AP_SPECIALIST", description: "Accounts payable specialist for liabilities, invoices, and vendor management.", permissions: TenantMembershipRepo.ROLE_PERMISSIONS.AP_SPECIALIST },
+        { role: "AUDITOR_VIEWER", description: "Read-only access to treasury balances, master journal, and audit logs.", permissions: TenantMembershipRepo.ROLE_PERMISSIONS.AUDITOR_VIEWER },
+        { role: "API_SERVICE", description: "Scoped machine-to-machine API key identity for programmatic integrations.", permissions: ["read:treasury", "write:liabilities", "read:journal"] },
       ]);
     }
 
@@ -544,6 +1199,7 @@ export class SystemHttpServer {
         const result = await AuthService.login({
           email: body.email,
           password: body.password,
+          mfaCode: body.mfaCode || body.totpCode || body.code,
           userAgent: req.headers["user-agent"],
           ipAddress: req.socket.remoteAddress,
         });
@@ -554,6 +1210,23 @@ export class SystemHttpServer {
           ...result,
         });
       } catch (err: any) {
+        const msg = err?.message || "";
+        if (typeof msg === "string" && msg.startsWith("MFA_REQUIRED")) {
+          return this.sendJson(req, res, 401, {
+            success: false,
+            mfaRequired: true,
+            error: "MFA_REQUIRED",
+            message: msg,
+          });
+        }
+        if (typeof msg === "string" && msg.startsWith("INVALID_MFA_CODE")) {
+          return this.sendJson(req, res, 401, {
+            success: false,
+            mfaRequired: true,
+            error: "INVALID_MFA_CODE",
+            message: msg,
+          });
+        }
         return this.sendJson(req, res, 401, { success: false, error: err.message });
       }
     }
@@ -607,8 +1280,6 @@ export class SystemHttpServer {
         if (!isValid) {
           return this.sendJson(req, res, 401, { error: "INVALID_SIGNATURE", message: "Cryptographic signature verification failed." });
         }
-        this.siweNonces.delete(address);
-        await SiweNonceRepo.consumeNonce(address).catch(() => {});
 
         const authorizedApprovers = AuthorizationGate.getAuthorizedAdminAddresses().map((a) => a.toLowerCase());
         const isApprover = authorizedApprovers.includes(address.toLowerCase());
@@ -616,6 +1287,41 @@ export class SystemHttpServer {
 
         const email = `${address.slice(0, 10)}@wallet.bizarc.local`;
         let user = await UserRepo.getUserByEmail(email);
+
+        if (user && user.mfa_enabled && user.mfa_secret) {
+          const rawCode = body.mfaCode || body.totpCode || body.code;
+          const mfaCode =
+            typeof rawCode === "string" || typeof rawCode === "number"
+              ? String(rawCode).trim()
+              : "";
+          if (!mfaCode) {
+            return this.sendJson(req, res, 401, {
+              success: false,
+              error: "MFA_REQUIRED",
+              mfaRequired: true,
+              message: "Two-factor authenticator code required to complete wallet sign-in.",
+            });
+          }
+
+          let mfaValid = false;
+          try {
+            mfaValid = verifyTotpCode(decryptSecret(user.mfa_secret), mfaCode, 1);
+          } catch {
+            mfaValid = false;
+          }
+          if (!mfaValid) {
+            return this.sendJson(req, res, 401, {
+              success: false,
+              error: "INVALID_MFA_CODE",
+              mfaRequired: true,
+              message: "Invalid or expired two-factor authenticator code.",
+            });
+          }
+        }
+
+        this.siweNonces.delete(address);
+        await SiweNonceRepo.consumeNonce(address).catch(() => {});
+
         let tenant = (await TenantRepo.getTenantById("default_org")) || (await TenantRepo.getTenantBySlug("corp"));
         if (!tenant) {
           tenant = await TenantRepo.createTenant({ name: "Primary Treasury", slug: "primary-treasury" });
@@ -676,6 +1382,13 @@ export class SystemHttpServer {
     // CATEGORY 11: AUTHENTICATION, SESSIONS & ROLES (PUBLIC LOGIN / EXCHANGE)
     // ─────────────────────────────────────────────────────────────────────────────
     if (pathname === "/api/auth/session" && method === "POST") {
+      if (process.env.NODE_ENV === "production") {
+        return this.sendJson(req, res, 403, {
+          success: false,
+          error: "FORBIDDEN_IN_PRODUCTION",
+          message: "Development session minting via POST /api/auth/session is disabled in production.",
+        });
+      }
       const body = await this.parseBody(req);
       const configuredKey =
         process.env.BIZARC_API_KEY ||
@@ -728,6 +1441,489 @@ export class SystemHttpServer {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
+    // PRE-BEARER EXTERNAL INGRESS: OAUTH CALLBACK & SIGNED WEBHOOKS
+    // ─────────────────────────────────────────────────────────────────────────────
+    if (pathname === "/api/integrations/oauth/callback" && (method === "GET" || method === "POST")) {
+      try {
+        const body = method === "POST" ? await this.parseBody(req).catch(() => ({})) : {};
+        const code = url.searchParams.get("code") || body.code;
+        const rawState = url.searchParams.get("state") || body.state;
+
+        if (!rawState) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "MISSING_OAUTH_STATE",
+            message: "Missing required signed OAuth 'state' nonce.",
+          });
+        }
+
+        const stateVerification = this.verifyOAuthState(String(rawState));
+        if (!stateVerification.valid || !stateVerification.companyId) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: "INVALID_OAUTH_STATE",
+            message: stateVerification.error || "Invalid or expired OAuth state nonce.",
+          });
+        }
+
+        const companyId = stateVerification.companyId;
+        const optionalAuth = await this.authenticate(req);
+        if (optionalAuth.authenticated && optionalAuth.role !== "MASTER_ADMIN" && !optionalAuth.user?.is_system_admin) {
+          const authCompanyId = optionalAuth.tenant?.tenant_id || optionalAuth.session?.companyId;
+          if (authCompanyId && authCompanyId !== companyId) {
+            return this.sendJson(req, res, 403, {
+              success: false,
+              error: "FORBIDDEN_TENANT_MISMATCH",
+              message: "Authenticated tenant does not match signed OAuth state.",
+            });
+          }
+        }
+
+        const requestedProvider = url.searchParams.get("provider") || body.provider;
+        const provider = requestedProvider || stateVerification.provider || "GOOGLE_WORKSPACE";
+        if (
+          requestedProvider &&
+          stateVerification.provider &&
+          String(requestedProvider).trim().toUpperCase() !== stateVerification.provider
+        ) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: "OAUTH_PROVIDER_MISMATCH",
+            message: "Requested OAuth provider does not match signed OAuth state.",
+          });
+        }
+
+        if (!code) {
+          return this.sendJson(req, res, 400, { success: false, error: "Missing authorization 'code'." });
+        }
+
+        const providerKey = String(provider).trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+        const providerOAuthMap: Record<string, { tokenUrl?: string; clientId?: string; clientSecret?: string }> = {
+          GOOGLE_WORKSPACE: {
+            tokenUrl: process.env.GOOGLE_OAUTH_TOKEN_URL || "https://oauth2.googleapis.com/token",
+            clientId: process.env.GOOGLE_CLIENT_ID || process.env.GOOGLE_WORKSPACE_CLIENT_ID,
+            clientSecret: process.env.GOOGLE_CLIENT_SECRET || process.env.GOOGLE_WORKSPACE_CLIENT_SECRET,
+          },
+          GOOGLE: {
+            tokenUrl: process.env.GOOGLE_OAUTH_TOKEN_URL || "https://oauth2.googleapis.com/token",
+            clientId: process.env.GOOGLE_CLIENT_ID || process.env.GOOGLE_WORKSPACE_CLIENT_ID,
+            clientSecret: process.env.GOOGLE_CLIENT_SECRET || process.env.GOOGLE_WORKSPACE_CLIENT_SECRET,
+          },
+          GMAIL: {
+            tokenUrl: process.env.GOOGLE_OAUTH_TOKEN_URL || "https://oauth2.googleapis.com/token",
+            clientId: process.env.GOOGLE_CLIENT_ID || process.env.GOOGLE_WORKSPACE_CLIENT_ID,
+            clientSecret: process.env.GOOGLE_CLIENT_SECRET || process.env.GOOGLE_WORKSPACE_CLIENT_SECRET,
+          },
+          STRIPE: {
+            tokenUrl: process.env.STRIPE_OAUTH_TOKEN_URL || "https://connect.stripe.com/oauth/token",
+            clientId: process.env.STRIPE_CLIENT_ID,
+            clientSecret: process.env.STRIPE_CLIENT_SECRET,
+          },
+          QUICKBOOKS: {
+            tokenUrl: process.env.QUICKBOOKS_OAUTH_TOKEN_URL || "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+            clientId: process.env.QUICKBOOKS_CLIENT_ID,
+            clientSecret: process.env.QUICKBOOKS_CLIENT_SECRET,
+          },
+          XERO: {
+            tokenUrl: process.env.XERO_OAUTH_TOKEN_URL || "https://identity.xero.com/connect/token",
+            clientId: process.env.XERO_CLIENT_ID,
+            clientSecret: process.env.XERO_CLIENT_SECRET,
+          },
+          SLACK: {
+            tokenUrl: process.env.SLACK_OAUTH_TOKEN_URL || "https://slack.com/api/oauth.v2.access",
+            clientId: process.env.SLACK_CLIENT_ID,
+            clientSecret: process.env.SLACK_CLIENT_SECRET,
+          },
+          NETSUITE: {
+            tokenUrl: process.env.NETSUITE_OAUTH_TOKEN_URL || process.env.NETSUITE_TOKEN_URL,
+            clientId: process.env.NETSUITE_CLIENT_ID,
+            clientSecret: process.env.NETSUITE_CLIENT_SECRET,
+          },
+          MICROSOFT_365: {
+            tokenUrl:
+              process.env.MICROSOFT_365_TOKEN_URL ||
+              process.env.MICROSOFT_OAUTH_TOKEN_URL ||
+              "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+            clientId: process.env.MICROSOFT_365_CLIENT_ID || process.env.MICROSOFT_CLIENT_ID,
+            clientSecret: process.env.MICROSOFT_365_CLIENT_SECRET || process.env.MICROSOFT_CLIENT_SECRET,
+          },
+        };
+
+        const oauthCfg = providerOAuthMap[providerKey] || {
+          tokenUrl: process.env[`${providerKey}_TOKEN_URL`] || process.env[`${providerKey}_OAUTH_TOKEN_URL`],
+          clientId: process.env[`${providerKey}_CLIENT_ID`],
+          clientSecret: process.env[`${providerKey}_CLIENT_SECRET`],
+        };
+
+        if (!oauthCfg.tokenUrl || !oauthCfg.clientId || !oauthCfg.clientSecret) {
+          return this.sendJson(req, res, 503, {
+            success: false,
+            error: "OAUTH_PROVIDER_NOT_CONFIGURED",
+            message: `OAuth client credentials or token endpoint are not configured for provider '${provider}'.`,
+          });
+        }
+
+        const redirectUri =
+          url.searchParams.get("redirect_uri") ||
+          body.redirectUri ||
+          process.env[`${providerKey}_REDIRECT_URI`] ||
+          process.env.OAUTH_REDIRECT_URI ||
+          `http://${req.headers.host || `localhost:${this.port}`}/api/integrations/oauth/callback`;
+
+        const formParams = new URLSearchParams({
+          grant_type: "authorization_code",
+          code: String(code),
+          client_id: oauthCfg.clientId,
+          client_secret: oauthCfg.clientSecret,
+          redirect_uri: redirectUri,
+        });
+
+        const tokenRes = await fetch(oauthCfg.tokenUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            Accept: "application/json",
+          },
+          body: formParams.toString(),
+        });
+
+        const tokenPayload: any = await tokenRes.json().catch(() => ({}));
+        if (!tokenRes.ok || !tokenPayload?.access_token) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "OAUTH_TOKEN_EXCHANGE_FAILED",
+            message:
+              tokenPayload?.error_description ||
+              tokenPayload?.error ||
+              `OAuth token exchange failed for '${provider}' (HTTP ${tokenRes.status}).`,
+          });
+        }
+
+        const encryptedAccessToken = encryptSecret(String(tokenPayload.access_token));
+        const encryptedRefreshToken = tokenPayload.refresh_token
+          ? encryptSecret(String(tokenPayload.refresh_token))
+          : null;
+        const expiresAt = tokenPayload.expires_in
+          ? new Date(Date.now() + Number(tokenPayload.expires_in) * 1000)
+          : null;
+
+        const stored = await TenantOAuthRepo.storeToken({
+          company_id: companyId,
+          provider,
+          access_token_encrypted: encryptedAccessToken,
+          refresh_token_encrypted: encryptedRefreshToken,
+          token_scope: tokenPayload.scope || url.searchParams.get("scope") || body.scope || "default",
+          expires_at: expiresAt,
+          session_metadata: {
+            oauthCodeFlow: true,
+            tokenType: tokenPayload.token_type || "Bearer",
+            exchangedAt: new Date().toISOString(),
+            timestamp: Date.now(),
+          },
+        });
+
+        return this.sendJson(req, res, 200, {
+          success: true,
+          companyId,
+          provider: stored.provider,
+          status: "CONNECTED",
+          message: `OAuth callback completed successfully for ${stored.provider}.`,
+        });
+      } catch (err: any) {
+        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
+      }
+    }
+
+    if ((pathname === "/api/webhooks/circle" || pathname === "/api/webhooks/circle-mint") && method === "POST") {
+      try {
+        const { rawBody, body } = await this.parseRawAndJsonBody(req);
+        const verification = await this.verifyWebhookRequest(req, rawBody, "circle");
+        if (!verification.verified) {
+          return this.sendJson(req, res, 401, {
+            success: false,
+            error: "UNAUTHORIZED_WEBHOOK",
+            message: verification.error,
+          });
+        }
+
+        const eventType = body.type || body.eventType;
+        const isPayoutEvent = eventType === "payout.paid" || eventType === "payouts.complete";
+        const isDepositEvent =
+          eventType === "transfer.complete" ||
+          eventType === "payments.paid" ||
+          eventType === "deposits.complete";
+        const isSignedWebhook = !verification.auth?.authenticated;
+
+        const resolved = await this.resolveWebhookTenantAndAccount(url, body, verification, {
+          requireAccountId: isDepositEvent || (isSignedWebhook && isPayoutEvent),
+        });
+        if (!resolved.ok) {
+          return this.sendJson(req, res, resolved.status, {
+            success: false,
+            error: resolved.error,
+          });
+        }
+
+        let companyId = resolved.companyId;
+        let accountId = resolved.accountId;
+
+        if (isPayoutEvent) {
+          const payoutId = body.data?.id || body.payoutId;
+          if (!payoutId) {
+            return this.sendJson(req, res, 400, {
+              success: false,
+              error: "VALIDATION_ERROR: 'payoutId' (or 'data.id') is required for payout settlement events.",
+            });
+          }
+
+          const existingPayout = await FiatPayoutRepo.getPayoutById(payoutId);
+          if (existingPayout) {
+            const payoutCompanyId = existingPayout.company_id || "default_org";
+            if (companyId && payoutCompanyId !== companyId) {
+              return this.sendJson(req, res, 403, {
+                success: false,
+                error: `FORBIDDEN_PAYOUT_ACCESS: Payout '${payoutId}' does not belong to tenant '${companyId}'.`,
+              });
+            }
+            if (accountId && existingPayout.account_id && existingPayout.account_id !== accountId) {
+              return this.sendJson(req, res, 403, {
+                success: false,
+                error: `FORBIDDEN_PAYOUT_ACCESS: Payout '${payoutId}' does not belong to account '${accountId}'.`,
+              });
+            }
+            if (!accountId && existingPayout.account_id) {
+              const payoutAcc = await TreasuryAccountsRepo.getAccountById(existingPayout.account_id);
+              if (!payoutAcc) {
+                return this.sendJson(req, res, 404, {
+                  success: false,
+                  error: `ACCOUNT_NOT_FOUND: Treasury account '${existingPayout.account_id}' for payout '${payoutId}' does not exist.`,
+                });
+              }
+              const payoutAccCompanyId = payoutAcc.company_id || "default_org";
+              if (companyId && payoutAccCompanyId !== companyId) {
+                return this.sendJson(req, res, 403, {
+                  success: false,
+                  error: `FORBIDDEN_ACCOUNT_ACCESS: Account '${existingPayout.account_id}' does not belong to tenant '${companyId}'.`,
+                });
+              }
+              accountId = existingPayout.account_id;
+              companyId = companyId || payoutAccCompanyId;
+            }
+            await FiatPayoutRepo.confirmPayoutSettlement(existingPayout.payout_id);
+          } else {
+            if (!accountId) {
+              return this.sendJson(req, res, 400, {
+                success: false,
+                error: "VALIDATION_ERROR: 'accountId' is required when payout cannot be resolved by payoutId.",
+              });
+            }
+            const accountPayouts = await FiatPayoutRepo.getPayoutsByAccount(accountId);
+            const matchedPayout = accountPayouts.find(
+              (p) => p.payout_id === payoutId || p.circle_payout_ref === payoutId
+            );
+            if (matchedPayout) {
+              const payoutCompanyId = matchedPayout.company_id || "default_org";
+              if (companyId && payoutCompanyId !== companyId) {
+                return this.sendJson(req, res, 403, {
+                  success: false,
+                  error: `FORBIDDEN_PAYOUT_ACCESS: Payout '${payoutId}' does not belong to tenant '${companyId}'.`,
+                });
+              }
+              await FiatPayoutRepo.confirmPayoutSettlement(matchedPayout.payout_id);
+            }
+          }
+
+          this.broadcastSseEvent("BALANCE_MUTATED", { type: "CIRCLE_PAYOUT_SETTLED", payoutId, accountId, companyId, timestamp: Date.now() }, companyId);
+          return this.sendJson(req, res, 200, { success: true, event: eventType, status: "SETTLED" });
+        } else if (isDepositEvent) {
+          const trackingMemo = body.data?.trackingMemo || body.trackingMemo || body.data?.reference || `MINT_${Date.now()}`;
+          const amount = parseFloat(body.data?.amount?.amount || body.amountUsdc || body.amount || "0");
+          if (amount > 0 && accountId) {
+            await this.accountFundingService.reconcileDeposit({
+              accountId,
+              amountUsdc: amount,
+              depositReference: trackingMemo,
+              method: "FIAT_FEDWIRE",
+              sourceInstitution: "Circle Mint Webhook",
+            });
+
+            try {
+              await this.orchestrator.yieldMachine.recalculateForAccount(accountId);
+            } catch {}
+
+            this.broadcastSseEvent("BALANCE_MUTATED", { type: "CIRCLE_DEPOSIT_RECONCILED", accountId, amountUsdc: amount, companyId, timestamp: Date.now() }, companyId);
+          }
+          return this.sendJson(req, res, 200, { success: true, event: eventType, status: "DEPOSIT_RECONCILED", accountId, amountUsdc: amount });
+        }
+
+        return this.sendJson(req, res, 200, { success: true, received: true });
+      } catch (err: any) {
+        return this.sendJson(req, res, 400, { success: false, error: err.message });
+      }
+    }
+
+    if (pathname === "/api/webhooks/bank" && method === "POST") {
+      try {
+        const { rawBody, body } = await this.parseRawAndJsonBody(req);
+        const verification = await this.verifyWebhookRequest(req, rawBody, "bank");
+        if (!verification.verified) {
+          return this.sendJson(req, res, 401, {
+            success: false,
+            error: "UNAUTHORIZED_WEBHOOK",
+            message: verification.error,
+          });
+        }
+
+        const status = body.status || "SETTLED";
+        const isSignedWebhook = !verification.auth?.authenticated;
+        const resolved = await this.resolveWebhookTenantAndAccount(url, body, verification, {
+          requireAccountId: status === "SETTLED" || isSignedWebhook,
+        });
+        if (!resolved.ok) {
+          return this.sendJson(req, res, resolved.status, {
+            success: false,
+            error: resolved.error,
+          });
+        }
+
+        const companyId = resolved.companyId;
+        const accountId = resolved.accountId;
+        const trackingMemo = body.trackingMemo || body.transactionId || `BANK_WIRE_${Date.now()}`;
+        const amount = parseFloat(body.amountUsdc || body.amount || "0");
+
+        if (status === "SETTLED" && amount > 0 && accountId) {
+          await this.fiatFundingService.recordFiatDeposit({
+            accountId,
+            amountUsdc: amount,
+            depositReference: trackingMemo,
+            sourceBank: body.sourceBank || "Commercial Partner Bank",
+          });
+
+          try {
+            await this.orchestrator.yieldMachine.recalculateForAccount(accountId);
+          } catch {}
+
+          this.broadcastSseEvent("BALANCE_MUTATED", { type: "BANK_DEPOSIT_RECONCILED", accountId, amountUsdc: amount, trackingMemo, companyId, timestamp: Date.now() }, companyId);
+        }
+
+        return this.sendJson(req, res, 200, {
+          success: true,
+          eventId: body.eventId || `EV_${Date.now()}`,
+          status: "RECONCILED",
+          trackingMemo,
+        });
+      } catch (err: any) {
+        return this.sendJson(req, res, 400, { success: false, error: err.message });
+      }
+    }
+
+    if ((pathname === "/api/webhooks/ingest" || pathname === "/api/invoices/inbound") && method === "POST") {
+      try {
+        const { rawBody, body } = await this.parseRawAndJsonBody(req);
+        const verification = await this.verifyWebhookRequest(req, rawBody, "ingest");
+        if (!verification.verified) {
+          return this.sendJson(req, res, 401, {
+            success: false,
+            error: "UNAUTHORIZED_WEBHOOK",
+            message: verification.error,
+          });
+        }
+
+        let companyId: string;
+        if (verification.auth?.authenticated) {
+          const activeId = verification.auth.tenant?.tenant_id || verification.auth.session?.companyId || "default_org";
+          const requestedId = body.companyId || url.searchParams.get("companyId");
+          if (requestedId && requestedId !== activeId && verification.auth.role !== "MASTER_ADMIN" && !verification.auth.user?.is_system_admin) {
+            return this.sendJson(req, res, 403, {
+              success: false,
+              error: `FORBIDDEN_TENANT_ACCESS: Cross-tenant access to '${requestedId}' is forbidden.`,
+            });
+          }
+          companyId = requestedId || activeId;
+        } else {
+          companyId = body.companyId || url.searchParams.get("companyId") || "default_org";
+        }
+
+        if (body.accountId) {
+          const acc = await TreasuryAccountsRepo.getAccountById(body.accountId);
+          if (!acc || (acc.company_id && acc.company_id !== companyId)) {
+            return this.sendJson(req, res, 403, { success: false, error: `FORBIDDEN: Account '${body.accountId}' does not belong to active tenant.` });
+          }
+        }
+        const result = await this.orchestrator.onInboundInvoice({ ...body, companyId });
+        this.broadcastSseEvent(
+          "state_machine:transition",
+          { machine: "LiabilityDiscoveryStateMachine", trigger: "onInboundInvoice", companyId, result, timestamp: Date.now() },
+          companyId
+        );
+        return this.sendJson(req, res, result.success ? 200 : 400, result);
+      } catch (err: any) {
+        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
+      }
+    }
+
+    // Single-Origin Static SPA Serving (when built frontend/dist exists, e.g., Docker / production)
+    if ((method === "GET" || method === "HEAD") && pathname !== "/api" && !pathname.startsWith("/api/")) {
+      const distDir = path.resolve(process.cwd(), "frontend", "dist");
+      const indexHtmlPath = path.join(distDir, "index.html");
+      if (fs.existsSync(indexHtmlPath)) {
+        let decodedPath = "/";
+        try {
+          decodedPath = decodeURIComponent(pathname);
+        } catch {
+          return this.sendJson(req, res, 400, { error: "BAD_REQUEST", message: "Invalid URL encoding." });
+        }
+        const relPath = decodedPath.replace(/^\/+/, "") || "index.html";
+        const candidatePath = path.resolve(distDir, relPath);
+        if (candidatePath !== distDir && !candidatePath.startsWith(distDir + path.sep)) {
+          return this.sendJson(req, res, 403, { error: "FORBIDDEN", message: "Path traversal denied." });
+        }
+
+        let targetFile: string | null = null;
+        try {
+          if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+            targetFile = candidatePath;
+          } else if (!path.extname(relPath) || !pathname.startsWith("/assets/")) {
+            targetFile = indexHtmlPath;
+          }
+        } catch {
+          targetFile = null;
+        }
+
+        if (targetFile) {
+          const ext = path.extname(targetFile).toLowerCase();
+          const mimeMap: Record<string, string> = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".mjs": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".webmanifest": "application/manifest+json; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".ico": "image/x-icon",
+            ".woff2": "font/woff2",
+            ".txt": "text/plain; charset=utf-8",
+          };
+          res.writeHead(200, {
+            "Content-Type": mimeMap[ext] || "application/octet-stream",
+            "Cache-Control": ext === ".html" || targetFile.endsWith("sw.js") ? "no-cache" : "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+          });
+          if (method === "HEAD") {
+            res.end();
+          } else {
+            fs.createReadStream(targetFile).pipe(res);
+          }
+          return;
+        }
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
     // INGRESS AUTHENTICATION BARRIER
     // ─────────────────────────────────────────────────────────────────────────────
     const auth = await this.authenticate(req);
@@ -735,6 +1931,43 @@ export class SystemHttpServer {
       return this.sendJson(req, res, 401, {
         error: "UNAUTHORIZED",
         message: auth.error,
+      });
+    }
+
+    // Enforce API key scope permissions when authenticated via a scoped tenant API key
+    if (auth.isApiKey === true && !this.isApiKeyAuthorized(auth.permissions, method || "GET", pathname)) {
+      return this.sendJson(req, res, 403, {
+        success: false,
+        error: "FORBIDDEN_API_KEY_SCOPE",
+        message: `API key lacks required scope for ${method} ${pathname}.`,
+      });
+    }
+
+    // Centralized Read-Only Role & Fail-Closed Mutation Guard
+    const normalizedAuthRole = (auth.role || auth.session?.role || "").toUpperCase();
+    const isMutationMethod = MUTATION_METHODS.has(method || "GET");
+    const isExemptFromMutationGuard =
+      pathname.startsWith("/api/auth/") ||
+      pathname.startsWith("/api/v1/auth/") ||
+      pathname === "/api/swaps/estimate" ||
+      pathname === "/api/audit/journal/verify" ||
+      pathname === "/api/audit/verify-tx" ||
+      pathname === "/api/governance/enforcer/simulate" ||
+      pathname === "/api/memory/search" ||
+      pathname === "/api/notifications/read" ||
+      pathname === "/api/notifications/read-all" ||
+      pathname === "/api/v1/notifications/read" ||
+      pathname === "/api/v1/notifications/read-all";
+
+    if (
+      isMutationMethod &&
+      !isExemptFromMutationGuard &&
+      (READ_ONLY_ROLES.has(normalizedAuthRole) || !ALLOWED_MUTATION_ROLES.has(normalizedAuthRole))
+    ) {
+      return this.sendJson(req, res, 403, {
+        success: false,
+        error: "FORBIDDEN",
+        message: `Role '${normalizedAuthRole || "UNKNOWN"}' is not permitted to perform ${method} mutations on ${pathname}.`,
       });
     }
 
@@ -749,6 +1982,33 @@ export class SystemHttpServer {
       }
       throw new Error(`FORBIDDEN_TENANT_ACCESS: Cross-tenant access to '${requestedCompanyId}' is forbidden.`);
     };
+
+    // Modular Domain Routers (Phases 1-5)
+    if (pathname.startsWith("/api/")) {
+      const activeTenantId = auth.tenant?.tenant_id || auth.session?.companyId || "default_org";
+      const routeCtx: RouteContext = {
+        req,
+        res,
+        pathname,
+        method: method || "GET",
+        url,
+        auth,
+        tenantId: activeTenantId,
+        server: this,
+        daemon: this.daemon,
+        swarm: this.swarm,
+        orchestrator: this.orchestrator,
+        accountManagementService: this.accountManagementService,
+        accountFundingService: this.accountFundingService,
+        parseBody: <T = any>() => this.parseBody(req) as Promise<T>,
+        sendJson: (statusCode: number, data: any) => this.sendJson(req, res, statusCode, data),
+        resolveTenantId,
+      };
+      const handledByDomainRouter = await dispatchDomainRoutes(routeCtx);
+      if (handledByDomainRouter) {
+        return;
+      }
+    }
 
     // Category 11 & New Auth Me
     if ((pathname === "/api/auth/me" || pathname === "/api/auth/session") && method === "GET") {
@@ -862,10 +2122,17 @@ export class SystemHttpServer {
       if (auth.role !== "OWNER" && auth.role !== "CFO" && auth.role !== "MASTER_ADMIN") {
         return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Only Owners and CFOs can update organization settings." });
       }
-      const activeTenantId = auth.tenant?.tenant_id || auth.session?.companyId || "default_org";
-      const body = await this.parseBody(req);
-      const updated = await TenantRepo.updateTenant(activeTenantId, body);
-      return this.sendJson(req, res, 200, { success: true, tenant: updated, company: updated });
+      try {
+        const activeTenantId = auth.tenant?.tenant_id || auth.session?.companyId || "default_org";
+        const body = await this.parseBody(req);
+        const updated = await TenantRepo.updateTenant(activeTenantId, body);
+        return this.sendJson(req, res, 200, { success: true, tenant: updated, company: updated });
+      } catch (err: any) {
+        return this.sendJson(req, res, 400, {
+          success: false,
+          error: err?.message || "INVALID_REQUEST",
+        });
+      }
     }
 
     if ((pathname === "/api/team/members" || pathname === "/api/v1/teams/members") && method === "GET") {
@@ -899,18 +2166,22 @@ export class SystemHttpServer {
       return this.sendJson(req, res, 200, { success: true, count: invitations.length, invitations });
     }
 
-    const memberRoleMatch = pathname.match(/^\/api(?:\/v1)?\/teams\/members\/([^/]+)\/role$/) ||
-      (method === "PATCH" && pathname.match(/^\/api\/team\/members\/([^/]+)$/));
+    const memberRoleMatch = pathname.match(/^\/api(?:\/v1)?\/teams?\/members\/([^/]+)\/role$/) ||
+      (method === "PATCH" && pathname.match(/^\/api(?:\/v1)?\/teams?\/members\/([^/]+)$/));
     if (memberRoleMatch && (method === "PUT" || method === "PATCH")) {
       const targetUserId = memberRoleMatch[1];
       const activeTenantId = auth.tenant?.tenant_id || auth.session?.companyId || "default_org";
+      const actorRole = (auth.role === "MASTER_ADMIN" ? "OWNER" : auth.role) as TenantRole | undefined;
+      if (!actorRole) {
+        return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Authenticated role is required." });
+      }
       try {
         const body = await this.parseBody(req);
         const updated = await TeamService.updateMemberRole({
           tenantId: activeTenantId,
           targetUserId,
           newRole: body.role,
-          actorRole: (auth.role as any) || "OWNER",
+          actorRole,
         });
         return this.sendJson(req, res, 200, { success: true, membership: updated });
       } catch (err: any) {
@@ -919,15 +2190,19 @@ export class SystemHttpServer {
       }
     }
 
-    const memberDelMatch = pathname.match(/^\/api(?:\/v1)?\/teams\/members\/([^/]+)$/);
+    const memberDelMatch = pathname.match(/^\/api(?:\/v1)?\/teams?\/members\/([^/]+)$/);
     if (memberDelMatch && method === "DELETE") {
       const targetUserId = memberDelMatch[1];
       const activeTenantId = auth.tenant?.tenant_id || auth.session?.companyId || "default_org";
+      const actorRole = (auth.role === "MASTER_ADMIN" ? "OWNER" : auth.role) as TenantRole | undefined;
+      if (!actorRole) {
+        return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Authenticated role is required." });
+      }
       try {
         await TeamService.removeMember({
           tenantId: activeTenantId,
           targetUserId,
-          actorRole: (auth.role as any) || "OWNER",
+          actorRole,
         });
         return this.sendJson(req, res, 200, { success: true, message: "Member removed from organization." });
       } catch (err: any) {
@@ -936,12 +2211,16 @@ export class SystemHttpServer {
       }
     }
 
-    const inviteDelMatch = pathname.match(/^\/api(?:\/v1)?\/teams\/invitations\/([^/]+)$/);
+    const inviteDelMatch = pathname.match(/^\/api(?:\/v1)?\/teams?\/(?:invitations|invites)\/([^/]+)$/);
     if (inviteDelMatch && method === "DELETE") {
       const invitationId = inviteDelMatch[1];
       const activeTenantId = auth.tenant?.tenant_id || auth.session?.companyId || "default_org";
+      const actorRole = (auth.role === "MASTER_ADMIN" ? "OWNER" : auth.role) as TenantRole | undefined;
+      if (!actorRole) {
+        return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Authenticated role is required." });
+      }
       try {
-        await TeamService.revokeInvitation(activeTenantId, invitationId, (auth.role as any) || "OWNER");
+        await TeamService.revokeInvitation(activeTenantId, invitationId, actorRole);
         return this.sendJson(req, res, 200, { success: true, message: "Invitation revoked." });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -959,6 +2238,10 @@ export class SystemHttpServer {
     }
 
     if ((pathname === "/api/api-keys" || pathname === "/api/v1/settings/api-keys") && method === "POST") {
+      const actorRole = (auth.role === "MASTER_ADMIN" ? "OWNER" : auth.role) as TenantRole | undefined;
+      if (!actorRole) {
+        return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Authenticated role is required." });
+      }
       try {
         const body = await this.parseBody(req);
         const activeTenantId = auth.tenant?.tenant_id || auth.session?.companyId || "default_org";
@@ -968,7 +2251,7 @@ export class SystemHttpServer {
           scopes: body.scopes,
           createdByUserId: auth.user?.user_id,
           expiresInDays: body.expiresInDays,
-          actorRole: (auth.role as any) || "OWNER",
+          actorRole,
         });
         return this.sendJson(req, res, 201, {
           success: true,
@@ -986,8 +2269,12 @@ export class SystemHttpServer {
     if (keyDelMatch && method === "DELETE") {
       const keyId = keyDelMatch[1];
       const activeTenantId = auth.tenant?.tenant_id || auth.session?.companyId || "default_org";
+      const actorRole = (auth.role === "MASTER_ADMIN" ? "OWNER" : auth.role) as TenantRole | undefined;
+      if (!actorRole) {
+        return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Authenticated role is required." });
+      }
       try {
-        await TenantApiKeyService.revokeApiKey(keyId, activeTenantId, (auth.role as any) || "OWNER");
+        await TenantApiKeyService.revokeApiKey(keyId, activeTenantId, actorRole);
         return this.sendJson(req, res, 200, { success: true, message: "API key revoked." });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -1025,6 +2312,12 @@ export class SystemHttpServer {
     }
 
     if (pathname === "/api/accounts/transfer" && method === "POST") {
+      if (auth.role === "AUDITOR_VIEWER") {
+        return this.sendJson(req, res, 403, {
+          success: false,
+          error: "FORBIDDEN: Read-only Auditor role cannot initiate inter-account transfers.",
+        });
+      }
       try {
         const body = await this.parseBody(req);
         const companyId = resolveTenantId(body.companyId);
@@ -1051,27 +2344,97 @@ export class SystemHttpServer {
           });
         }
 
-        // Enforce Layer 1 / Layer 2 Authorization
-        if (amountUsdcNum > 500 && !body.adminSignature && !body.clearanceCode) {
+        // Enforce Layer 1 / Layer 2 Cryptographic Authorization
+        if (amountUsdcNum > 500) {
+          const authVerification = await AuthorizationGate.verifyAuthorization({
+            actionType: "INTER_ACCOUNT_TRANSFER",
+            accountId: fromAccountId,
+            amountUsdc: amountUsdcStr,
+            adminSignature: body.adminSignature,
+            clearanceCode: body.clearanceCode,
+            sprsRequestId: body.sprsRequestId,
+            typedData: body.typedData,
+            consumeClearance: true,
+          });
+          if (!authVerification.isAuthorized) {
+            return this.sendJson(req, res, 403, {
+              success: false,
+              error: "AUTHORIZATION_REQUIRED",
+              message:
+                authVerification.reason ||
+                "Inter-account transfers exceeding $500 USDC require valid EIP-712 adminSignature, approved SPRS, or Enforcer clearanceCode.",
+            });
+          }
+        }
+
+        // Enforce liquid balance and min_operating_floor_usdc invariant
+        const tripartite = await this.dynamicRecords.getTripartiteBalance(fromAccountId);
+        const amountRaw = this.dynamicRecords.parseUsdcToRaw(amountUsdcStr);
+        if (tripartite.liquidCashRaw < amountRaw) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "INSUFFICIENT_LIQUID_BALANCE",
+            message: `Source account '${fromAccountId}' has insufficient liquid USDC (${tripartite.liquidCashUsdc} USDC available, ${amountUsdcStr} USDC requested).`,
+          });
+        }
+
+        const minOperatingFloorUsdc = Number(fromAcc.min_operating_floor_usdc ?? 0);
+        const minFloorRaw = this.dynamicRecords.parseUsdcToRaw(minOperatingFloorUsdc.toFixed(6));
+        if (tripartite.liquidCashRaw - amountRaw < minFloorRaw) {
           return this.sendJson(req, res, 403, {
             success: false,
-            error: "AUTHORIZATION_REQUIRED",
-            message: "Inter-account transfers exceeding $500 USDC require EIP-712 adminSignature or clearanceCode.",
+            error: "OPERATING_FLOOR_VIOLATION",
+            message: `Transfer of ${amountUsdcStr} USDC would breach '${fromAccountId}' minimum operating floor of ${minOperatingFloorUsdc.toFixed(6)} USDC (current liquid balance: ${tripartite.liquidCashUsdc} USDC).`,
+          });
+        }
+
+        if (!toAcc.wallet_address || !/^0x[0-9a-fA-F]{40}$/.test(toAcc.wallet_address)) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "INVALID_DESTINATION_WALLET",
+            message: `Destination account '${toAccountId}' does not have a valid on-chain wallet address.`,
           });
         }
 
         const transferId = `TRANSFER_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
 
+        // Execute real on-chain USDC transfer via ArcTransactionExecutor BEFORE recording journal/audit rows
+        const executor = new ArcTransactionExecutor();
+        const execution = await executor.execute({
+          targetContract: ARC_CONSTANTS.USDC_PREDEPLOY,
+          abi: USDC_ABI,
+          functionName: "transfer",
+          args: [toAcc.wallet_address as `0x${string}`, amountRaw],
+          idempotencyKey: `transfer:${fromAccountId}:${toAccountId}:${transferId}`,
+        });
+        const txHash = execution.txHash;
+
         // Append immutable dual-entry voucher to Master Journal
-        await MasterJournalRepo.appendEntry({
+        const journalEntry = await MasterJournalRepo.appendEntry({
           account_id: fromAccountId,
           company_id: companyId,
           action_type: "INTER_ACCOUNT_TRANSFER",
           debit_account: `${companyId}:${toAccountId}`,
           credit_account: `${companyId}:${fromAccountId}`,
           amount_usdc: amountUsdcNum,
-          document_ref: transferId,
+          document_ref: `${transferId}:${txHash}`,
         });
+
+        this.broadcastSseEvent(
+          "ledger:appended",
+          {
+            companyId,
+            accountId: fromAccountId,
+            actionType: "INTER_ACCOUNT_TRANSFER",
+            amountUsdc: amountUsdcStr,
+            documentRef: `${transferId}:${txHash}`,
+            txHash,
+            sequenceId: journalEntry?.sequence_id,
+            hash: journalEntry?.current_hash,
+            timestamp: Date.now(),
+          },
+          companyId
+        );
 
         // Tamper-evident Audit Log
         await AuditLogRepo.appendAuditLog({
@@ -1080,10 +2443,18 @@ export class SystemHttpServer {
           action_type: "INTER_ACCOUNT_TRANSFER",
           amount_usdc: amountUsdcNum,
           is_autonomous: false,
+          tx_hash: txHash,
+          counterparty_address: toAcc.wallet_address,
           reason: body.reason || body.memo || `Transferred ${amountUsdcStr} USDC to ${toAccountId}`,
-          pre_state_snapshot: { fromAccountId, toAccountId, amountUsdc: amountUsdcStr },
-          post_state_snapshot: { transferId, status: "COMPLETED" },
-          actor_agent: auth.session?.operatorId || "HUMAN_OPERATOR",
+          pre_state_snapshot: {
+            fromAccountId,
+            toAccountId,
+            amountUsdc: amountUsdcStr,
+            liquidBalanceUsdc: tripartite.liquidCashUsdc,
+            minOperatingFloorUsdc,
+          },
+          post_state_snapshot: { transferId, txHash, status: "COMPLETED" },
+          actor_agent: auth.session?.operatorId || auth.user?.email || "HUMAN_OPERATOR",
         });
 
         // Trigger dynamic record recalculation
@@ -1092,19 +2463,25 @@ export class SystemHttpServer {
           await this.orchestrator.yieldMachine.recalculateForAccount(toAccountId);
         } catch {}
 
-        this.broadcastSseEvent("BALANCE_MUTATED", {
-          type: "TRANSFER",
-          companyId,
-          fromAccountId,
-          toAccountId,
-          amountUsdc: amountUsdcStr,
-          transferId,
-          timestamp: Date.now(),
-        });
+        this.broadcastSseEvent(
+          "BALANCE_MUTATED",
+          {
+            type: "TRANSFER",
+            companyId,
+            fromAccountId,
+            toAccountId,
+            amountUsdc: amountUsdcStr,
+            transferId,
+            txHash,
+            timestamp: Date.now(),
+          },
+          companyId
+        );
 
         return this.sendJson(req, res, 200, {
           success: true,
           transferId,
+          txHash,
           fromAccountId,
           toAccountId,
           amountUsdc: amountUsdcStr,
@@ -1116,8 +2493,14 @@ export class SystemHttpServer {
       }
     }
 
-    // Account Detail, Update, Deactivation
-    if (pathname.startsWith("/api/accounts/") && !pathname.includes("/fund") && !pathname.includes("/funding-options") && !pathname.endsWith("/transfer")) {
+    // Account Update & Deactivation (GET /api/accounts/:id is handled by modular treasuryRouter)
+    if (
+      pathname.startsWith("/api/accounts/") &&
+      !pathname.includes("/fund") &&
+      !pathname.includes("/funding-options") &&
+      !pathname.endsWith("/transfer") &&
+      (method === "PUT" || method === "DELETE")
+    ) {
       const parts = pathname.split("/");
       const accountId = parts[3];
       try {
@@ -1128,19 +2511,7 @@ export class SystemHttpServer {
           return this.sendJson(req, res, 404, { success: false, error: `Account '${accountId}' not found in active tenant.` });
         }
 
-        if (method === "GET") {
-          let intelligence: any = null;
-          try {
-            intelligence = await this.accountIntelligenceService.getAccountIntelligence(accountId);
-          } catch {}
-
-          return this.sendJson(req, res, 200, { success: true, data: { account, intelligence } });
-        }
-
         if (method === "PUT") {
-          if (auth.role === "AUDITOR_VIEWER") {
-            return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Read-only Auditor role cannot update accounts." });
-          }
           const body = await this.parseBody(req);
           const updated = await this.accountManagementService.updateAccount(
             companyId,
@@ -1151,9 +2522,6 @@ export class SystemHttpServer {
         }
 
         if (method === "DELETE") {
-          if (auth.role === "AUDITOR_VIEWER") {
-            return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Read-only Auditor role cannot delete accounts." });
-          }
           const result = await this.accountManagementService.deactivateAccount(companyId, accountId);
           return this.sendJson(req, res, 200, { success: true, message: result.message });
         }
@@ -1204,17 +2572,7 @@ export class SystemHttpServer {
           return this.sendJson(req, res, 404, { success: false, error: `SPRS Request '${requestId}' not found in active tenant.` });
         }
 
-        const typedData = AuthorizationGate.getIntentAuthorizationTypedData(
-          {
-            permissionRequestId: sprs.request_id,
-            actionType: sprs.action_type || sprs.payload?.actionType || "DISBURSAL",
-            accountId: sprs.payload?.accountId || "acc_primary",
-            amountUsdc: Number(sprs.amount_usdc || 0).toFixed(6),
-            nonce: BigInt(sprs.payload?.nonce ?? 0),
-            deadline: BigInt(sprs.payload?.deadline ?? Math.floor(Date.now() / 1000) + 86400),
-          },
-          5042002
-        );
+        const typedData = await this.buildSprsSigningTypedData(sprs, companyId);
 
         const signerAllowlist = AuthorizationGate.getAuthorizedAdminAddresses();
 
@@ -1238,41 +2596,13 @@ export class SystemHttpServer {
     if (pathname.startsWith("/api/sprs/") && pathname.endsWith("/sign") && method === "POST") {
       const parts = pathname.split("/");
       const requestId = parts[3];
-      try {
-        const body = await this.parseBody(req).catch(() => ({}));
-        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
-        const sprs = await PermissionRequestRepo.getRequestById(requestId, companyId);
-        if (!sprs) {
-          return this.sendJson(req, res, 404, { success: false, error: `SPRS Request '${requestId}' not found in active tenant.` });
-        }
-
-        if (!body.privateKey && !(process.env.NODE_ENV === "test" && process.env.ENABLE_MOCKS === "true")) {
-          return this.sendJson(req, res, 400, {
-            success: false,
-            error: "SIGNATURE_KEY_REQUIRED",
-            message: "Explicit admin privateKey or client-side Web3 signature required to sign SPRS requests.",
-          });
-        }
-
-        const adminSignature = await AuthorizationGate.createAdminSignature({
-          permissionRequestId: sprs.request_id,
-          actionType: sprs.action_type || sprs.payload?.actionType || "DISBURSAL",
-          accountId: sprs.payload?.accountId || "acc_primary",
-          amountUsdc: Number(sprs.amount_usdc || 0).toFixed(6),
-          privateKey: body.privateKey,
-          nonce: sprs.payload?.nonce ? BigInt(sprs.payload.nonce) : 0n,
-          deadline: sprs.payload?.deadline ? BigInt(sprs.payload.deadline) : BigInt(Math.floor(Date.now() / 1000) + 86400),
-        });
-
-        return this.sendJson(req, res, 200, {
-          success: true,
-          requestId: sprs.request_id,
-          adminSignature,
-        });
-      } catch (err: any) {
-        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
-        return this.sendJson(req, res, status, { success: false, error: err.message });
-      }
+      return this.sendJson(req, res, 410, {
+        success: false,
+        error: "GONE_SERVER_SIDE_SIGNING_REMOVED",
+        message: `Server-side private key signing has been permanently removed. Use browser EIP-712 signing via GET /api/sprs/${requestId}/signing-payload followed by POST /api/sprs/${requestId}/decision.`,
+        signingPayloadUrl: `/api/sprs/${requestId}/signing-payload`,
+        decisionUrl: `/api/sprs/${requestId}/decision`,
+      });
     }
 
     if (pathname.startsWith("/api/sprs/") && pathname.endsWith("/decision") && method === "POST") {
@@ -1287,7 +2617,7 @@ export class SystemHttpServer {
         }
 
         if (body.decision === "APPROVE") {
-          if (auth.role && auth.role !== "MASTER_ADMIN" && auth.role !== "OWNER" && auth.role !== "CFO" && auth.role !== "TREASURY_OFFICER") {
+          if (!auth.role || (auth.role !== "MASTER_ADMIN" && auth.role !== "OWNER" && auth.role !== "CFO" && auth.role !== "TREASURY_OFFICER")) {
             return this.sendJson(req, res, 403, {
               error: "FORBIDDEN",
               message: "Only CFO, Owner, and Treasury Officer roles have authorization to approve SPRS requests.",
@@ -1301,13 +2631,21 @@ export class SystemHttpServer {
           }
         }
 
+        const typedData = await this.buildSprsSigningTypedData(sprs, companyId);
+
         const result = await this.orchestrator.handleSprsDecision({
           requestId,
           decision: body.decision,
           adminSignature: body.adminSignature,
           adminInstruction: body.adminInstruction,
           reason: body.reason,
+          typedData,
         });
+        this.broadcastSseEvent(
+          "state_machine:transition",
+          { machine: "SprsDecision", requestId, decision: body.decision, companyId, result, timestamp: Date.now() },
+          companyId
+        );
         return this.sendJson(req, res, result.success ? 200 : 400, result);
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -1342,9 +2680,12 @@ export class SystemHttpServer {
         const companyId = resolveTenantId(url.searchParams.get("companyId"));
         const accountId = url.searchParams.get("accountId") || undefined;
         const horizonDays = url.searchParams.get("horizonDays") ? parseInt(url.searchParams.get("horizonDays")!, 10) : 30;
+        const tenantAccounts = await TreasuryAccountsRepo.getAccountsByCompany(companyId);
+        const tenantAccountIds = new Set(tenantAccounts.map((a) => a.account_id));
+
         if (accountId) {
           const acc = await TreasuryAccountsRepo.getAccountById(accountId);
-          if (!acc || (acc.company_id && acc.company_id !== companyId)) {
+          if (!acc || (acc.company_id && acc.company_id !== companyId) || !tenantAccountIds.has(accountId)) {
             return this.sendJson(req, res, 403, { success: false, error: `FORBIDDEN: Account '${accountId}' does not belong to active tenant.` });
           }
         }
@@ -1358,8 +2699,8 @@ export class SystemHttpServer {
           // If live onchain RPC fails or throws DataFeedError in offline test environment,
           // construct balanceOverrides from verified PostgreSQL dynamic tripartite records
           const accounts = accountId
-            ? [await TreasuryAccountsRepo.getAccountById(accountId)].filter(Boolean)
-            : await TreasuryAccountsRepo.getAccountsByCompany(companyId);
+            ? tenantAccounts.filter((a) => a.account_id === accountId)
+            : tenantAccounts;
           const balanceOverrides: Record<string, any> = {};
           for (const acc of accounts) {
             if (acc) {
@@ -1376,7 +2717,73 @@ export class SystemHttpServer {
             balanceOverrides,
           });
         }
-        return this.sendJson(req, res, 200, { success: true, data: state });
+
+        // Enforce strict tenant scoping on synthesized operational state
+        const scopedAccounts = state.balances.accounts.filter((a) => tenantAccountIds.has(a.accountId));
+        const totalLiquidRaw = scopedAccounts.reduce((acc, a) => acc + BigInt(a.liquidRaw || 0n), 0n);
+        const totalInvestedRaw = scopedAccounts.reduce((acc, a) => acc + BigInt(a.investedRaw || 0n), 0n);
+        const totalEffectiveRaw = totalLiquidRaw + totalInvestedRaw;
+
+        const scopedUpcoming = state.liabilities.upcomingItems.filter((item) => tenantAccountIds.has(item.accountId));
+        const scopedSafeRecords = state.safeToInvestHorizon.accountRecords.filter((r) => tenantAccountIds.has(r.accountId));
+        const scopedCheckpoints = state.erpSyncStatus.recentCheckpoints.filter(
+          (c) => !c.accountId || tenantAccountIds.has(c.accountId)
+        );
+        const scopedAuditEvents = state.auditState.auditLog.recentAuditEvents.filter((e) =>
+          tenantAccountIds.has(e.accountId)
+        );
+        const tenantPendingSprs = await PermissionRequestRepo.getPendingRequests(companyId).catch(() => []);
+        const scopedState = {
+          ...state,
+          companyId,
+          balances: {
+            ...state.balances,
+            totalLiquidRaw,
+            totalLiquidUsdc: this.dynamicRecords.formatRawToUsdc(totalLiquidRaw),
+            totalInvestedRaw,
+            totalInvestedUsyc: this.dynamicRecords.formatRawToUsdc(totalInvestedRaw),
+            totalEffectiveRaw,
+            totalEffectiveUsdc: this.dynamicRecords.formatRawToUsdc(totalEffectiveRaw),
+            accounts: scopedAccounts,
+          },
+          liabilities: {
+            ...state.liabilities,
+            upcomingItems: scopedUpcoming,
+          },
+          safeToInvestHorizon: {
+            ...state.safeToInvestHorizon,
+            accountRecords: scopedSafeRecords,
+          },
+          erpSyncStatus: {
+            ...state.erpSyncStatus,
+            recentCheckpoints: scopedCheckpoints,
+          },
+          auditState: {
+            ...state.auditState,
+            auditLog: {
+              ...state.auditState.auditLog,
+              recentAuditEvents: scopedAuditEvents,
+            },
+          },
+          transactionState: {
+            ...state.transactionState,
+            pendingSprs: {
+              count: tenantPendingSprs.length,
+              requests: tenantPendingSprs.map((r) => ({
+                requestId: r.request_id,
+                actionType: r.action_type,
+                amountUsdc: Number(r.amount_usdc || 0),
+                reason: r.reason,
+                createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+              })),
+            },
+            activeAccountLocks: state.transactionState.activeAccountLocks.filter((id) =>
+              tenantAccountIds.has(id)
+            ),
+          },
+        };
+
+        return this.sendJson(req, res, 200, { success: true, data: scopedState });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
         return this.sendJson(req, res, status, { success: false, error: err.message });
@@ -1387,17 +2794,23 @@ export class SystemHttpServer {
       try {
         const companyId = resolveTenantId(url.searchParams.get("companyId"));
         const overview = await this.orchestrator.getTreasuryOverview(companyId);
-        const accounts = Array.from(overview);
+        const accounts = Array.isArray((overview as any)?.accounts)
+          ? (overview as any).accounts
+          : Array.isArray(overview)
+            ? [...overview]
+            : [];
+        const structuredOverview = {
+          companyId,
+          totalLiquidUsdc: (overview as any)?.totalLiquidUsdc || "0.000000",
+          totalInvestedUsyc: (overview as any)?.totalInvestedUsyc || "0.000000",
+          totalEffectiveUsdc: (overview as any)?.totalEffectiveUsdc || "0.000000",
+          tripartiteInvariantVerified: (overview as any)?.tripartiteInvariantVerified ?? true,
+          accounts,
+        };
         return this.sendJson(req, res, 200, {
           success: true,
-          overview: {
-            companyId,
-            totalLiquidUsdc: (overview as any).totalLiquidUsdc || "0.000000",
-            totalInvestedUsyc: (overview as any).totalInvestedUsyc || "0.000000",
-            totalEffectiveUsdc: (overview as any).totalEffectiveUsdc || "0.000000",
-            tripartiteInvariantVerified: true,
-            accounts,
-          },
+          overview: structuredOverview,
+          data: structuredOverview,
         });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -1406,32 +2819,58 @@ export class SystemHttpServer {
     }
 
     if (pathname === "/api/treasury/distribution" && method === "GET") {
+      const emptyDistribution = {
+        totalNetWorthUsdc: "0.000000",
+        totalLiquidUsdc: "0.000000",
+        totalInvestedUsyc: "0.000000",
+        totalCommittedLiabilities30dUsdc: "0.000000",
+        totalProtectedReserveUsdc: "0.000000",
+        totalFreeCapitalUsdc: "0.000000",
+        isSolvent: true,
+        totalSurplusUsdc: "0.000000",
+        distributions: [],
+      };
+      let resolvedCompanyId = "";
+      let scopedAccounts: any[] = [];
       try {
-        const companyId = resolveTenantId(url.searchParams.get("companyId"));
-        const accounts = await TreasuryAccountsRepo.getAccountsByCompany(companyId);
+        resolvedCompanyId = resolveTenantId(url.searchParams.get("companyId"));
+        scopedAccounts = await TreasuryAccountsRepo.getAccountsByCompany(resolvedCompanyId);
+        if (scopedAccounts.length === 0) {
+          return this.sendJson(req, res, 200, {
+            success: true,
+            distribution: emptyDistribution,
+            data: emptyDistribution,
+          });
+        }
         const accountFilter: Record<string, any> = {};
-        for (const a of accounts) {
+        for (const a of scopedAccounts) {
           accountFilter[a.account_id] = {};
         }
         const distribution = await this.unifiedAssetAggregatorService.aggregateCompanyAssets(
-          accounts.length > 0 ? accountFilter : undefined
+          accountFilter,
+          resolvedCompanyId
         );
-        return this.sendJson(req, res, 200, { success: true, distribution });
+        return this.sendJson(req, res, 200, { success: true, distribution, data: distribution });
       } catch (err: any) {
         if (err instanceof DataFeedError || err?.name === "DataFeedError" || err?.message?.includes("DataFeedError")) {
+          if (scopedAccounts.length > 0 && resolvedCompanyId) {
+            const fallbackOverrides: Record<string, { investedUsyc: string }> = {};
+            for (const a of scopedAccounts) {
+              const trip = await this.dynamicRecords.getTripartiteBalance(a.account_id);
+              fallbackOverrides[a.account_id] = {
+                investedUsyc: trip.investedYieldUsdc,
+              };
+            }
+            const distribution = await this.unifiedAssetAggregatorService.aggregateCompanyAssets(
+              fallbackOverrides,
+              resolvedCompanyId
+            );
+            return this.sendJson(req, res, 200, { success: true, distribution, data: distribution });
+          }
           return this.sendJson(req, res, 200, {
             success: true,
-            distribution: {
-              totalNetWorthUsdc: "0.000000",
-              totalLiquidUsdc: "0.000000",
-              totalInvestedUsyc: "0.000000",
-              totalCommittedLiabilities30dUsdc: "0.000000",
-              totalProtectedReserveUsdc: "0.000000",
-              totalFreeCapitalUsdc: "0.000000",
-              isSolvent: true,
-              totalSurplusUsdc: "0.000000",
-              distributions: [],
-            },
+            distribution: emptyDistribution,
+            data: emptyDistribution,
           });
         }
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -1476,8 +2915,8 @@ export class SystemHttpServer {
       try {
         const companyId = resolveTenantId(url.searchParams.get("companyId"));
         const accountId = url.searchParams.get("accountId") || undefined;
-        const shortfalls = await this.predictiveRefunderService.scanUpcomingLiabilities({ accountId });
-        return this.sendJson(req, res, 200, { success: true, shortfalls });
+        const shortfalls = await this.predictiveRefunderService.scanUpcomingLiabilities({ accountId, companyId });
+        return this.sendJson(req, res, 200, { success: true, shortfalls, data: shortfalls });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
         return this.sendJson(req, res, status, { success: false, error: err.message });
@@ -1486,9 +2925,56 @@ export class SystemHttpServer {
 
     if (pathname === "/api/treasury/shortfalls/run" && method === "POST") {
       try {
-        const companyId = resolveTenantId(url.searchParams.get("companyId"));
-        const result = await this.predictiveRefunderService.runPredictiveRefundCycle();
-        this.broadcastSseEvent("BALANCE_MUTATED", { type: "SHORTFALL_RUN", companyId, result, timestamp: Date.now() });
+        const body = await this.parseBody(req).catch(() => ({}));
+        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
+        const requestedAccountId = body.accountId || url.searchParams.get("accountId") || undefined;
+
+        if (requestedAccountId) {
+          const acc = await TreasuryAccountsRepo.getAccountById(requestedAccountId);
+          if (!acc || (acc.company_id && acc.company_id !== companyId)) {
+            return this.sendJson(req, res, 403, {
+              success: false,
+              error: `FORBIDDEN: Account '${requestedAccountId}' does not belong to active tenant.`,
+            });
+          }
+        }
+
+        const upcoming = await this.predictiveRefunderService.scanUpcomingLiabilities({
+          companyId,
+          accountId: requestedAccountId,
+        });
+
+        const byAccount = new Map<string, typeof upcoming>();
+        for (const lia of upcoming) {
+          const list = byAccount.get(lia.accountId) || [];
+          list.push(lia);
+          byAccount.set(lia.accountId, list);
+        }
+
+        const recallsExecuted = [];
+        for (const [accId, liabilities] of byAccount.entries()) {
+          const ownedAcc = await TreasuryAccountsRepo.getAccountByIdAndCompany(accId, companyId);
+          if (!ownedAcc) continue;
+          const assessment = await this.predictiveRefunderService.assessAccountShortfall({
+            accountId: accId,
+            upcomingLiabilities: liabilities,
+          });
+          if (assessment.requiresRecall && assessment.canCoverFromUsyc) {
+            const recallRes = await this.predictiveRefunderService.executePredictiveRecall({
+              accountId: accId,
+              shortfallRaw: assessment.shortfallRaw,
+              reason: `Autonomous predictive pre-funding: ${assessment.shortfallUsdc} USDC shortfall across ${liabilities.length} upcoming liabilities due within redemption lead time.`,
+            });
+            recallsExecuted.push(recallRes);
+          }
+        }
+
+        const result = {
+          companyId,
+          scannedCount: upcoming.length,
+          recallsExecuted,
+        };
+        this.broadcastSseEvent("BALANCE_MUTATED", { type: "SHORTFALL_RUN", companyId, result, timestamp: Date.now() }, companyId);
         return this.sendJson(req, res, 200, { success: true, result });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -1560,40 +3046,14 @@ export class SystemHttpServer {
       }
     }
 
-    if (pathname === "/api/notifications" && method === "GET") {
-      try {
-        const companyId = resolveTenantId(url.searchParams.get("companyId"));
-        const logs = await AuditLogRepo.getAuditLogsByCompany(companyId, 50);
-        const notifications = logs.map((l) => ({
-          id: l.log_id || crypto.randomUUID(),
-          type: l.action_type,
-          severity: l.action_type.includes("ALERT") || l.action_type.includes("DENIED") ? "HIGH" : "INFO",
-          title: l.action_type.replace(/_/g, " "),
-          message: l.reason || `${l.actor_agent || "Agent"} recorded ${l.action_type}`,
-          createdAt: l.timestamp || new Date(),
-          read: false,
-        }));
-        return this.sendJson(req, res, 200, { success: true, count: notifications.length, notifications });
-      } catch (err: any) {
-        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
-        return this.sendJson(req, res, status, { success: false, error: err.message });
-      }
-    }
-
-    if (pathname === "/api/notifications/read" && method === "POST") {
-      return this.sendJson(req, res, 200, { success: true, markedRead: true });
-    }
-
     // ─────────────────────────────────────────────────────────────────────────────
     // CATEGORY 4: LIABILITIES & INVOICE SETTLEMENT APIS
     // ─────────────────────────────────────────────────────────────────────────────
     if (pathname === "/api/liabilities" && method === "POST") {
-      if (auth.role === "AUDITOR_VIEWER") {
-        return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Read-only Auditor role cannot create liabilities." });
-      }
       try {
         const body = await this.parseBody(req);
         const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
+        const resolvedPreferredRail = body.preferredPaymentRail || body.preferredRail;
         if (body.frequencyCron || body.frequency_cron || body.isRecurring) {
           const recResult = await RecurringLiabilityService.addRecurringLiability({
             spec: {
@@ -1607,7 +3067,7 @@ export class SystemHttpServer {
               frequencyCron: body.frequencyCron || body.frequency_cron || "0 0 1 * *",
               payoutAddress: body.payoutAddress,
               poReference: body.poReference,
-              preferredPaymentRail: body.preferredPaymentRail,
+              preferredPaymentRail: resolvedPreferredRail,
               preferredSubMethod: body.preferredSubMethod,
               bankDetails: body.fiatDetails || body.bankDetails,
               cryptoDetails: body.cryptoDetails,
@@ -1618,7 +3078,10 @@ export class SystemHttpServer {
           });
           return this.sendJson(req, res, 201, { success: true, ...recResult });
         }
-        const liability = await this.liabilityManagementService.createLiability(companyId, body);
+        const liability = await this.liabilityManagementService.createLiability(companyId, {
+          ...body,
+          preferredPaymentRail: resolvedPreferredRail,
+        });
         return this.sendJson(req, res, 201, { success: true, data: liability });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -1695,11 +3158,73 @@ export class SystemHttpServer {
     }
 
     if (
+      (pathname === "/api/liability-proposals" || pathname === "/api/liabilities/proposals") &&
+      method === "GET"
+    ) {
+      try {
+        const companyId = resolveTenantId(url.searchParams.get("companyId"));
+        const proposals = await RecurringProposalRepo.getPendingProposals(companyId);
+        return this.sendJson(req, res, 200, {
+          success: true,
+          companyId,
+          count: proposals.length,
+          data: proposals,
+        });
+      } catch (err: any) {
+        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
+      }
+    }
+
+    if (
+      (pathname === "/api/liability-proposals" || pathname === "/api/liabilities/proposals") &&
+      method === "POST"
+    ) {
+      try {
+        const body = await this.parseBody(req);
+        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
+        const targetAccountId = body.accountId || "acc_primary";
+        const ownedAccount = await TreasuryAccountsRepo.getAccountByIdAndCompany(targetAccountId, companyId);
+        if (!ownedAccount) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: `FORBIDDEN: Account '${targetAccountId}' does not belong to active tenant.`,
+          });
+        }
+        if (body.liabilityId) {
+          const existingLiability = await LiabilityRepo.getLiabilityById(body.liabilityId);
+          if (existingLiability && existingLiability.company_id && existingLiability.company_id !== companyId) {
+            return this.sendJson(req, res, 403, {
+              success: false,
+              error: `FORBIDDEN: Liability '${body.liabilityId}' does not belong to active tenant.`,
+            });
+          }
+        }
+        const isHuman = (auth.role === "OWNER" || auth.role === "CFO") && body.isHumanInitiated === true && (body.proposedBy === "HUMAN" || !body.proposedBy);
+        const proposal = await RecurringProposalRepo.submitProposal({
+          actionType: body.actionType || "ADD",
+          liabilityId: body.liabilityId,
+          accountId: targetAccountId,
+          vendorId: body.vendorId,
+          proposedBy: isHuman ? "HUMAN" : (body.proposedBy || "LiabilityRadarAgent"),
+          details: body.details,
+          isHumanInitiated: isHuman,
+        });
+        this.broadcastSseEvent("proposal:created", { proposalId: proposal.proposal_id, companyId, proposal }, companyId);
+        return this.sendJson(req, res, 201, { success: true, data: proposal });
+      } catch (err: any) {
+        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
+      }
+    }
+
+    if (
       pathname.startsWith("/api/liabilities/") &&
       !pathname.endsWith("/payment-method") &&
       !pathname.endsWith("/dispute") &&
       !pathname.endsWith("/decision") &&
-      pathname !== "/api/liabilities/preflight-alerts"
+      pathname !== "/api/liabilities/preflight-alerts" &&
+      pathname !== "/api/liabilities/proposals"
     ) {
       const parts = pathname.split("/");
       const liabilityId = parts[3];
@@ -1817,53 +3342,12 @@ export class SystemHttpServer {
     }
 
 
-    if (
-      (pathname === "/api/liability-proposals" || pathname === "/api/liabilities/proposals") &&
-      method === "GET"
-    ) {
-      try {
-        const companyId = resolveTenantId(url.searchParams.get("companyId"));
-        const proposals = await RecurringProposalRepo.getPendingProposals();
-        return this.sendJson(req, res, 200, {
-          success: true,
-          companyId,
-          count: proposals.length,
-          data: proposals,
-        });
-      } catch (err: any) {
-        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
-        return this.sendJson(req, res, status, { success: false, error: err.message });
-      }
-    }
-
-    if (
-      (pathname === "/api/liability-proposals" || pathname === "/api/liabilities/proposals") &&
-      method === "POST"
-    ) {
-      try {
-        const body = await this.parseBody(req);
-        const isHuman = (auth.role === "OWNER" || auth.role === "CFO") && body.isHumanInitiated === true && (body.proposedBy === "HUMAN" || !body.proposedBy);
-        const proposal = await RecurringProposalRepo.submitProposal({
-          actionType: body.actionType || "ADD",
-          liabilityId: body.liabilityId,
-          accountId: body.accountId || "acc_primary",
-          vendorId: body.vendorId,
-          proposedBy: isHuman ? "HUMAN" : (body.proposedBy || "LiabilityRadarAgent"),
-          details: body.details,
-          isHumanInitiated: isHuman,
-        });
-        this.broadcastSseEvent("proposal:created", { proposalId: proposal.proposal_id, proposal });
-        return this.sendJson(req, res, 201, { success: true, data: proposal });
-      } catch (err: any) {
-        return this.sendJson(req, res, 400, { success: false, error: err.message });
-      }
-    }
-
     const proposalDecisionMatch = pathname.match(/^\/api\/liability-proposals\/([^/]+)\/decision$/);
     if (proposalDecisionMatch && method === "POST") {
       const proposalId = proposalDecisionMatch[1];
       try {
         const body = await this.parseBody(req);
+        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
         const decision = (body.decision || body.action || "").toUpperCase();
         const adminInstruction = body.adminInstruction || body.instructions || body.reason || "Decided by CFO";
 
@@ -1874,13 +3358,31 @@ export class SystemHttpServer {
           });
         }
 
+        const existingProposal = await RecurringProposalRepo.getProposalById(proposalId);
+        if (!existingProposal) {
+          return this.sendJson(req, res, 404, {
+            success: false,
+            error: `Proposal '${proposalId}' not found.`,
+          });
+        }
+        const ownedAccount = await TreasuryAccountsRepo.getAccountByIdAndCompany(
+          existingProposal.account_id,
+          companyId
+        );
+        if (!ownedAccount) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: `FORBIDDEN: Proposal '${proposalId}' does not belong to active tenant.`,
+          });
+        }
+
         let updated: any;
         if (decision === "APPROVE") {
           updated = await RecurringProposalRepo.approveProposal(proposalId, adminInstruction);
-          this.broadcastSseEvent("proposal:approved", { proposalId, proposal: updated });
+          this.broadcastSseEvent("proposal:approved", { proposalId, companyId, proposal: updated }, companyId);
         } else {
           updated = await RecurringProposalRepo.rejectProposal(proposalId, adminInstruction);
-          this.broadcastSseEvent("proposal:rejected", { proposalId, proposal: updated });
+          this.broadcastSseEvent("proposal:rejected", { proposalId, companyId, proposal: updated }, companyId);
         }
 
         return this.sendJson(req, res, 200, {
@@ -1891,7 +3393,11 @@ export class SystemHttpServer {
           data: updated,
         });
       } catch (err: any) {
-        const status = err.message.includes("not found") ? 404 : 400;
+        const status = err.message.startsWith("FORBIDDEN")
+          ? 403
+          : err.message.includes("not found")
+            ? 404
+            : 400;
         return this.sendJson(req, res, status, { success: false, error: err.message });
       }
     }
@@ -1901,7 +3407,25 @@ export class SystemHttpServer {
       const liabilityId = liabilityDecisionMatch[1];
       try {
         const body = await this.parseBody(req);
-        if (liabilityId.startsWith("PROP_") || (await RecurringProposalRepo.getProposalById(liabilityId))) {
+        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
+        const existingProposal = await RecurringProposalRepo.getProposalById(liabilityId);
+        if (liabilityId.startsWith("PROP_") || existingProposal) {
+          if (!existingProposal) {
+            return this.sendJson(req, res, 404, {
+              success: false,
+              error: `Proposal '${liabilityId}' not found.`,
+            });
+          }
+          const ownedAccount = await TreasuryAccountsRepo.getAccountByIdAndCompany(
+            existingProposal.account_id,
+            companyId
+          );
+          if (!ownedAccount) {
+            return this.sendJson(req, res, 403, {
+              success: false,
+              error: `FORBIDDEN: Proposal '${liabilityId}' does not belong to active tenant.`,
+            });
+          }
           const decision = (body.decision || body.action || "").toUpperCase();
           const adminInstruction = body.adminInstruction || body.instructions || body.reason || "Decided by CFO";
           if (decision !== "APPROVE" && decision !== "REJECT") {
@@ -1913,23 +3437,55 @@ export class SystemHttpServer {
           let updated: any;
           if (decision === "APPROVE") {
             updated = await RecurringProposalRepo.approveProposal(liabilityId, adminInstruction);
-            this.broadcastSseEvent("proposal:approved", { proposalId: liabilityId, proposal: updated });
+            this.broadcastSseEvent("proposal:approved", { proposalId: liabilityId, companyId, proposal: updated }, companyId);
           } else {
             updated = await RecurringProposalRepo.rejectProposal(liabilityId, adminInstruction);
-            this.broadcastSseEvent("proposal:rejected", { proposalId: liabilityId, proposal: updated });
+            this.broadcastSseEvent("proposal:rejected", { proposalId: liabilityId, companyId, proposal: updated }, companyId);
           }
           return this.sendJson(req, res, 200, { success: true, proposalId: liabilityId, status: updated.status, decision, data: updated });
         }
 
+        // Verify ownership of target liability and/or SPRS permission request before resolving decision
+        const targetLiability = await LiabilityRepo.getLiabilityById(liabilityId);
+        if (targetLiability && targetLiability.company_id && targetLiability.company_id !== companyId) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: `FORBIDDEN: Liability '${liabilityId}' does not belong to active tenant.`,
+          });
+        }
+
+        const resolvedRequestId = body.requestId || body.permissionRequestId || liabilityId;
+        const ownedSprs = await PermissionRequestRepo.getRequestById(resolvedRequestId, companyId);
+        if (!ownedSprs && !targetLiability) {
+          const anySprs = await PermissionRequestRepo.getRequestById(resolvedRequestId);
+          if (anySprs) {
+            return this.sendJson(req, res, 403, {
+              success: false,
+              error: `FORBIDDEN: Decision target '${resolvedRequestId}' does not belong to active tenant.`,
+            });
+          }
+          return this.sendJson(req, res, 404, {
+            success: false,
+            error: `Liability or permission request '${liabilityId}' not found for active tenant.`,
+          });
+        }
+        if ((body.requestId || body.permissionRequestId) && !ownedSprs) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: `FORBIDDEN: Permission request '${resolvedRequestId}' does not belong to active tenant.`,
+          });
+        }
+
         const result = await this.liabilityRadarService.resolveAdminDecision({
-          requestId: body.requestId || body.permissionRequestId || liabilityId,
+          requestId: resolvedRequestId,
           decision: body.decision,
           adminInstructions: body.instructions || body.adminInstruction,
         });
-        this.broadcastSseEvent("LIABILITY_MUTATED", { liabilityId, decision: body.decision, result, timestamp: Date.now() });
+        this.broadcastSseEvent("LIABILITY_MUTATED", { liabilityId, companyId, decision: body.decision, result, timestamp: Date.now() }, companyId);
         return this.sendJson(req, res, 200, { success: true, ...result });
       } catch (err: any) {
-        return this.sendJson(req, res, 400, { success: false, error: err.message });
+        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
       }
     }
 
@@ -1971,13 +3527,21 @@ export class SystemHttpServer {
       try {
         const body = await this.parseBody(req);
         const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
+        const vendorId = body.vendorId || `vnd_${crypto.randomUUID().slice(0, 8)}`;
+        const payoutRail = body.payoutRail || body.preferredPaymentRail || body.preferredRail;
+        const rawPayoutAddress = body.verifiedPayoutAddress ?? body.payoutAddress;
+        const verifiedPayoutAddress =
+          payoutRail === "FIAT_PAYOUT" && (!rawPayoutAddress || String(rawPayoutAddress).trim() === "")
+            ? null
+            : rawPayoutAddress;
+
         const vendor = await VendorLifecycleService.registerVendor({
-          vendorId: body.vendorId,
+          vendorId,
           companyId,
           name: body.name,
-          verifiedPayoutAddress: body.verifiedPayoutAddress || body.payoutAddress,
+          verifiedPayoutAddress,
           paymentEndpointUrl: body.paymentEndpointUrl,
-          payoutRail: body.payoutRail,
+          payoutRail,
           taxId: body.taxId,
           authorizedCategory: body.authorizedCategory,
           verifiedByAdmin: body.verifiedByAdmin || auth.session?.operatorId || "ADMIN_API",
@@ -1986,7 +3550,7 @@ export class SystemHttpServer {
         let bankAccount = null;
         if (body.bankDetails) {
           bankAccount = await VendorBankRepo.createBankAccount({
-            vendor_id: body.vendorId,
+            vendor_id: vendor.vendor_id || vendorId,
             company_id: companyId,
             account_holder_name: body.bankDetails.accountHolderName || body.name,
             iban_account_number: body.bankDetails.ibanAccountNumber,
@@ -2006,22 +3570,7 @@ export class SystemHttpServer {
       }
     }
 
-    if (pathname.startsWith("/api/vendors/") && method === "GET") {
-      const parts = pathname.split("/");
-      const vendorId = parts[3];
-      try {
-        const companyId = resolveTenantId(url.searchParams.get("companyId"));
-        const vendor = await VendorMasterRepo.getVendorById(vendorId, companyId);
-        if (!vendor) {
-          return this.sendJson(req, res, 404, { success: false, error: `Vendor '${vendorId}' not found for tenant.` });
-        }
-        const bankAccounts = await VendorBankRepo.getBankAccountsByVendor(vendorId, companyId);
-        return this.sendJson(req, res, 200, { success: true, data: { vendor, bankAccounts } });
-      } catch (err: any) {
-        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
-        return this.sendJson(req, res, status, { success: false, error: err.message });
-      }
-    }
+    // Note: GET /api/vendors/:id is handled by modular payablesRouter
 
     if (pathname.startsWith("/api/vendors/") && method === "PUT") {
       const parts = pathname.split("/");
@@ -2034,13 +3583,16 @@ export class SystemHttpServer {
           return this.sendJson(req, res, 404, { success: false, error: `Vendor '${vendorId}' not found for tenant.` });
         }
 
+        const actorId = auth.user?.email || auth.user?.user_id || auth.session?.operatorId || "ADMIN_API";
         const result = await VendorLifecycleService.proposeOrUpdateVendor({
           vendorId,
+          companyId,
           name: body.name,
-          newPayoutAddress: body.newAddress,
+          newPayoutAddress: body.newPayoutAddress || body.newAddress,
           newPaymentEndpointUrl: body.newPaymentEndpointUrl,
+          payoutRail: body.payoutRail || body.preferredPaymentRail,
           reason: body.reason || "Payout address update via Admin API",
-          proposedBy: body.forceOverride ? "HUMAN" : (auth.session?.operatorId || "ADMIN_API"),
+          proposedBy: actorId,
           adminSignature: body.adminSignature,
           sprsRequestId: body.sprsRequestId,
         });
@@ -2078,16 +3630,73 @@ export class SystemHttpServer {
     }
 
     if (pathname.startsWith("/api/vendors/") && method === "DELETE") {
+      if (auth.role !== "OWNER" && auth.role !== "CFO" && auth.role !== "MASTER_ADMIN") {
+        return this.sendJson(req, res, 403, {
+          success: false,
+          error: "FORBIDDEN: Only Owners, CFOs, and Master Admins can delete vendors.",
+        });
+      }
       const parts = pathname.split("/");
       const vendorId = parts[3];
       try {
-        const companyId = resolveTenantId(url.searchParams.get("companyId"));
+        const body = await this.parseBody(req).catch(() => ({}));
+        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
         const vendor = await VendorMasterRepo.getVendorById(vendorId, companyId);
         if (!vendor) {
           return this.sendJson(req, res, 404, { success: false, error: `Vendor '${vendorId}' not found for tenant.` });
         }
-        const deleted = await VendorMasterRepo.deleteVendor(vendorId, companyId);
-        return this.sendJson(req, res, 200, { success: true, deleted, vendorId });
+
+        const actorId = auth.user?.email || auth.user?.user_id || auth.session?.operatorId || "ADMIN_API";
+        const reason = body.reason || "Vendor removal via Admin API";
+
+        if (!body.sprsRequestId && !body.adminSignature) {
+          const sprsRequestId = `SPRS_DEL_VEND_${vendorId}_${Date.now()}`;
+          await PermissionRequestRepo.createRequest({
+            request_id: sprsRequestId,
+            company_id: companyId,
+            action_type: "REMOVE_VENDOR_MASTER",
+            reason: `Deactivating vendor ${vendor.name} (${vendorId}): ${reason}`,
+            amount_usdc: 0,
+            status: "PENDING",
+            payload: {
+              companyId,
+              vendorId,
+              vendorName: vendor.name,
+              reason,
+              proposedBy: actorId,
+            },
+          });
+          this.broadcastSseEvent(
+            "proposal:created",
+            { sprsRequestId, companyId, actionType: "REMOVE_VENDOR_MASTER", vendorId, timestamp: Date.now() },
+            companyId
+          );
+          return this.sendJson(req, res, 202, {
+            success: true,
+            status: "PENDING_HUMAN_APPROVAL",
+            sprsRequestId,
+            vendorId,
+            message: `Vendor deletion routed to SPRS governance approval (${sprsRequestId}).`,
+          });
+        }
+
+        const result = await VendorLifecycleService.removeVendor({
+          vendorId,
+          companyId,
+          reason,
+          proposedBy: actorId,
+          sprsRequestId: body.sprsRequestId,
+          adminSignature: body.adminSignature,
+        });
+        if (result.status === "PENDING_HUMAN_APPROVAL") {
+          return this.sendJson(req, res, 202, {
+            success: true,
+            status: result.status,
+            sprsRequestId: result.sprsRequestId,
+            vendorId,
+          });
+        }
+        return this.sendJson(req, res, 200, { success: true, deleted: true, status: result.status, vendorId });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
         return this.sendJson(req, res, status, { success: false, error: err.message });
@@ -2106,8 +3715,33 @@ export class SystemHttpServer {
         if (!acc || (acc.company_id && acc.company_id !== companyId)) {
           return this.sendJson(req, res, 403, { success: false, error: `FORBIDDEN: Account '${accountId}' does not belong to active tenant.` });
         }
-        const result = await this.orchestrator.yieldMachine.recalculateForAccount(accountId);
-        return this.sendJson(req, res, 200, { success: true, accountId, result });
+        const amountUsdcStr = this.parseUsdcString(body.amountUsdc);
+        const amountUsdc = Number(amountUsdcStr);
+        if (!Number.isFinite(amountUsdc) || amountUsdc <= 0) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "VALIDATION_ERROR",
+            message: "'amountUsdc' must be a finite positive number greater than 0.",
+          });
+        }
+
+        const safeToInvest = await this.dynamicRecords.calculateSafeToInvest(accountId);
+        const amountRaw = this.dynamicRecords.parseUsdcToRaw(amountUsdcStr);
+        if (amountRaw > safeToInvest.safeToInvestRaw) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "SAFE_TO_INVEST_CAP_EXCEEDED",
+            message: `Requested sweep amount (${amountUsdcStr} USDC) exceeds Safe-to-Invest cap (${safeToInvest.safeToInvestUsdc} USDC) for account '${accountId}'.`,
+            safeToInvestUsdc: safeToInvest.safeToInvestUsdc,
+          });
+        }
+
+        const result = await this.orchestrator.yieldMachine.executeOperatorSweep({
+          accountId,
+          amountUsdc,
+          reason: body.reason,
+        });
+        return this.sendJson(req, res, 200, { success: true, accountId, amountUsdc: amountUsdcStr, result });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
         return this.sendJson(req, res, status, { success: false, error: err.message });
@@ -2123,15 +3757,59 @@ export class SystemHttpServer {
         if (!acc || (acc.company_id && acc.company_id !== companyId)) {
           return this.sendJson(req, res, 403, { success: false, error: `FORBIDDEN: Account '${accountId}' does not belong to active tenant.` });
         }
-        const amountUsdc = Number(body.amountUsdc || 0);
-        const result = await this.orchestrator.yieldMachine.handleBalanceMutation({
+        const amountUsdcStr = this.parseUsdcString(body.amountUsdc);
+        const [whole, frac = ""] = amountUsdcStr.split(".");
+        const shortfallRaw = BigInt(whole) * 1_000_000n + BigInt(frac.padEnd(6, "0").slice(0, 6));
+        if (shortfallRaw <= 0n) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "VALIDATION_ERROR",
+            message: "'amountUsdc' must be greater than 0.",
+          });
+        }
+        const result = await this.predictiveRefunderService.executePredictiveRecall({
           accountId,
-          amountUsdc: -amountUsdc,
-          currentLiquidBalanceUsdc: 0,
-          origin: "USYC_RECALL",
-          forceImmediate: true,
+          shortfallRaw,
+          reason: body.reason || `Manual USYC yield recall of ${amountUsdcStr} USDC initiated via API.`,
+          clearanceCode: body.clearanceCode,
+          sprsRequestId: body.sprsRequestId,
+          adminSignature: body.adminSignature,
         });
-        return this.sendJson(req, res, 200, { success: true, accountId, amountUsdc, status: "RECALLED", result });
+        if (result.status === "EXECUTED") {
+          this.broadcastSseEvent(
+            "BALANCE_MUTATED",
+            { type: "USYC_RECALL", companyId, accountId, amountUsdc: amountUsdcStr, txHash: result.txHash, timestamp: Date.now() },
+            companyId
+          );
+          this.broadcastSseEvent(
+            "ledger:appended",
+            {
+              companyId,
+              accountId,
+              actionType: "PREDICTIVE_RECALL_SETTLED",
+              amountUsdc: amountUsdcStr,
+              sequenceId: result.journalSequenceId,
+              hash: result.journalHash,
+              timestamp: Date.now(),
+            },
+            companyId
+          );
+        }
+        const statusCode =
+          result.status === "EXECUTED"
+            ? 200
+            : result.status === "ESCALATE_TO_SPRS"
+              ? 202
+              : result.status === "REJECTED_UNAUTHORIZED"
+                ? 403
+                : 400;
+        return this.sendJson(req, res, statusCode, {
+          success: result.status === "EXECUTED" || result.status === "ESCALATE_TO_SPRS",
+          accountId,
+          amountUsdc: Number(amountUsdcStr),
+          status: result.status,
+          result,
+        });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
         return this.sendJson(req, res, status, { success: false, error: err.message });
@@ -2293,13 +3971,30 @@ export class SystemHttpServer {
       try {
         const body = await this.parseBody(req);
         const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
-        if (body.sourceAccountId) {
-          const acc = await TreasuryAccountsRepo.getAccountById(body.sourceAccountId);
-          if (!acc || (acc.company_id && acc.company_id !== companyId)) {
-            return this.sendJson(req, res, 403, { success: false, error: `FORBIDDEN: Account '${body.sourceAccountId}' does not belong to active tenant.` });
-          }
+        const targetAccountId = body.accountId || body.sourceAccountId;
+        if (!targetAccountId) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "VALIDATION_ERROR: 'accountId' is required to execute a swap.",
+          });
         }
-        const result = await this.swapService.executeSwap(body);
+        const acc = await TreasuryAccountsRepo.getAccountById(targetAccountId);
+        if (!acc) {
+          return this.sendJson(req, res, 404, {
+            success: false,
+            error: `Account '${targetAccountId}' not found.`,
+          });
+        }
+        if (acc.company_id && acc.company_id !== companyId) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: `FORBIDDEN: Account '${targetAccountId}' does not belong to active tenant.`,
+          });
+        }
+        const result = await this.swapService.executeSwap({
+          ...body,
+          accountId: targetAccountId,
+        });
         return this.sendJson(req, res, result.success ? 200 : 400, result);
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -2386,7 +4081,7 @@ export class SystemHttpServer {
           depositReference,
           amountUsdc,
         });
-        this.broadcastSseEvent("deposit:confirmed", { accountId, amountUsdc, depositReference, result });
+        this.broadcastSseEvent("deposit:confirmed", { companyId, accountId, amountUsdc, depositReference, result }, companyId);
         return this.sendJson(req, res, 200, { success: true, data: result });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -2428,162 +4123,7 @@ export class SystemHttpServer {
       }
     }
 
-    if (pathname === "/api/payments" && method === "GET") {
-      try {
-        const companyId = resolveTenantId(url.searchParams.get("companyId"));
-        const accountIdFilter = url.searchParams.get("accountId") || undefined;
-        const railFilter = url.searchParams.get("rail")?.toUpperCase() || undefined;
-        const limit = url.searchParams.get("limit") ? parseInt(url.searchParams.get("limit")!, 10) : 50;
-
-        const [journalEntries, fiatPayouts, swaps] = await Promise.all([
-          MasterJournalRepo.getEntriesByCompany(companyId, limit),
-          FiatPayoutRepo.getPayoutsByCompany(companyId, limit),
-          TokenSwapRepo.getSwapsByCompany(companyId, limit),
-        ]);
-
-        type UnifiedPaymentItem = {
-          id: string;
-          companyId: string;
-          accountId: string;
-          rail: "ARC_L1" | "MODULAR_SESSION_KEYS" | "ERC3009_AUTHORIZATION" | "GATEWAY_X402" | "FIAT_PAYOUT" | "TOKEN_SWAP" | string;
-          type: "DISBURSAL" | "PAYOUT" | "SWAP" | "TRANSFER" | "SETTLEMENT";
-          amountUsdc: string;
-          recipient: string;
-          status: "SETTLED" | "COMPLETED" | "PENDING" | "PROCESSING" | "INITIATED" | "FAILED" | "ESCALATED" | string;
-          txHash?: string | null;
-          reference?: string | null;
-          timestamp: string;
-          details?: Record<string, any>;
-        };
-
-        const unified: UnifiedPaymentItem[] = [];
-
-        // 1. Process Master Journal Entries (Rails 1, 2, 3, 4)
-        for (const j of journalEntries) {
-          const act = (j.action_type || "").toUpperCase();
-          let rail = "ARC_L1";
-          let pType: UnifiedPaymentItem["type"] = "DISBURSAL";
-
-          if (act.includes("FIAT")) {
-            rail = "FIAT_PAYOUT";
-            pType = "PAYOUT";
-          } else if (act.includes("SESSION")) {
-            rail = "MODULAR_SESSION_KEYS";
-            pType = "DISBURSAL";
-          } else if (act.includes("GATEWAY") || act.includes("X402")) {
-            rail = "GATEWAY_X402";
-            pType = "SETTLEMENT";
-          } else if (act.includes("ERC3009")) {
-            rail = "ERC3009_AUTHORIZATION";
-            pType = "DISBURSAL";
-          } else if (act.includes("SWAP")) {
-            rail = "TOKEN_SWAP";
-            pType = "SWAP";
-          } else if (act.includes("INTERNAL") || act.includes("TRANSFER")) {
-            rail = "ARC_L1";
-            pType = "TRANSFER";
-          }
-
-          unified.push({
-            id: j.sequence_id ? `jnl_${j.sequence_id}` : `jnl_${j.document_ref}`,
-            companyId: j.company_id || companyId,
-            accountId: j.account_id,
-            rail,
-            type: pType,
-            amountUsdc: Number(j.amount_usdc || 0).toFixed(6),
-            recipient: j.credit_account,
-            status: "SETTLED",
-            reference: j.document_ref,
-            txHash: j.current_hash,
-            timestamp: j.timestamp ? new Date(j.timestamp).toISOString() : new Date().toISOString(),
-            details: {
-              debitAccount: j.debit_account,
-              actionType: j.action_type,
-              previousHash: j.previous_hash,
-            },
-          });
-        }
-
-        // 2. Process Fiat Payouts (Rail 5)
-        for (const f of fiatPayouts) {
-          unified.push({
-            id: `fiat_${f.payout_id}`,
-            companyId: f.company_id || companyId,
-            accountId: f.account_id,
-            rail: "FIAT_PAYOUT",
-            type: "PAYOUT",
-            amountUsdc: Number(f.amount_usdc || 0).toFixed(6),
-            recipient: f.vendor_id,
-            status: f.status,
-            reference: f.circle_payout_ref || f.invoice_ref || f.payout_id,
-            txHash: f.burn_tx_hash || null,
-            timestamp: f.created_at ? new Date(f.created_at).toISOString() : new Date().toISOString(),
-            details: {
-              subMethod: f.sub_method,
-              feeUsdc: Number(f.fee_usdc || 0).toFixed(6),
-              imadOmadTrace: f.imad_omad_trace,
-              beneficiaryBankId: f.beneficiary_bank_id,
-            },
-          });
-        }
-
-        // 3. Process Swaps
-        for (const s of swaps) {
-          unified.push({
-            id: `swap_${s.swap_id}`,
-            companyId: s.company_id || companyId,
-            accountId: s.account_id,
-            rail: "TOKEN_SWAP",
-            type: "SWAP",
-            amountUsdc: Number(s.to_amount || s.from_amount || 0).toFixed(6),
-            recipient: `${s.to_token} on ${s.to_chain}`,
-            status: s.status === "COMPLETED" ? "SETTLED" : (s.status as any),
-            reference: s.swap_id,
-            txHash: s.tx_hash || null,
-            timestamp: s.created_at ? new Date(s.created_at).toISOString() : new Date().toISOString(),
-            details: {
-              fromChain: s.from_chain,
-              fromToken: s.from_token,
-              fromAmount: s.from_amount,
-              toChain: s.to_chain,
-              toToken: s.to_token,
-              toAmount: s.to_amount,
-              realizedRate: s.realized_rate,
-              routeAggregator: s.route_aggregator,
-            },
-          });
-        }
-
-        let filtered = unified;
-        if (accountIdFilter) {
-          filtered = filtered.filter((p) => p.accountId === accountIdFilter);
-        }
-        if (railFilter) {
-          filtered = filtered.filter((p) => p.rail.toUpperCase().includes(railFilter));
-        }
-
-        filtered.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-        const paginated = filtered.slice(0, limit);
-
-        return this.sendJson(req, res, 200, {
-          success: true,
-          companyId,
-          count: paginated.length,
-          total: filtered.length,
-          data: paginated,
-          rails: {
-            rail1: "ARC_L1 (DisbursalVaultRail)",
-            rail2: "MODULAR_SESSION_KEYS (ModularSessionKeyRail / CCTP)",
-            rail3: "ERC3009_AUTHORIZATION (Erc3009AuthorizationRail)",
-            rail4: "GATEWAY_X402 (GatewayX402Rail Nanopayments)",
-            rail5: "FIAT_PAYOUT (FiatPayoutRail Circle Mint ACH/Wire)",
-          },
-        });
-      } catch (err: any) {
-        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
-        return this.sendJson(req, res, status, { success: false, error: err.message });
-      }
-    }
+    // Note: GET /api/payments is handled by modular payablesRouter
 
     // ─────────────────────────────────────────────────────────────────────────────
     // CATEGORY 8: ONBOARDING WIZARD & MATH RULES QA APIS
@@ -2704,37 +4244,85 @@ export class SystemHttpServer {
       const parts = pathname.split("/");
       const sessionId = parts[4];
       try {
+        const companyId = resolveTenantId(url.searchParams.get("companyId"));
         const session = await WizardSessionRepo.getSession(sessionId);
         if (!session) {
           return this.sendJson(req, res, 404, { success: false, error: `Wizard session '${sessionId}' not found.` });
         }
+        if (session.company_id && session.company_id !== companyId) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: `FORBIDDEN: Wizard session '${sessionId}' does not belong to active tenant.`,
+          });
+        }
         return this.sendJson(req, res, 200, { success: true, session });
       } catch (err: any) {
-        return this.sendJson(req, res, 400, { success: false, error: err.message });
+        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
       }
     }
 
     if (pathname === "/api/onboarding/step" && method === "POST") {
       const body = await this.parseBody(req);
       try {
+        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
+        if (!body.sessionId) {
+          return this.sendJson(req, res, 400, { success: false, error: "VALIDATION_ERROR: 'sessionId' is required." });
+        }
+        const existingSession = await WizardSessionRepo.getSession(body.sessionId);
+        if (!existingSession) {
+          return this.sendJson(req, res, 404, { success: false, error: `Wizard session '${body.sessionId}' not found.` });
+        }
+        if (existingSession.company_id && existingSession.company_id !== companyId) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: `FORBIDDEN: Wizard session '${body.sessionId}' does not belong to active tenant.`,
+          });
+        }
         const result = await this.orchestrator.onboardingMachine.submitStep(
           body.sessionId,
           body.step,
           body.payload
         );
+        this.broadcastSseEvent(
+          "state_machine:transition",
+          { machine: "OnboardingStateMachine", trigger: "submitStep", step: body.step, sessionId: body.sessionId, companyId, timestamp: Date.now() },
+          companyId
+        );
         return this.sendJson(req, res, result.success ? 200 : 400, result);
       } catch (err: any) {
-        return this.sendJson(req, res, 400, { success: false, error: err.message });
+        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
       }
     }
 
     if (pathname === "/api/onboarding/activate" && method === "POST") {
       const body = await this.parseBody(req);
       try {
+        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
+        if (!body.sessionId) {
+          return this.sendJson(req, res, 400, { success: false, error: "VALIDATION_ERROR: 'sessionId' is required." });
+        }
+        const existingSession = await WizardSessionRepo.getSession(body.sessionId);
+        if (!existingSession) {
+          return this.sendJson(req, res, 404, { success: false, error: `Wizard session '${body.sessionId}' not found.` });
+        }
+        if (existingSession.company_id && existingSession.company_id !== companyId) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: `FORBIDDEN: Wizard session '${body.sessionId}' does not belong to active tenant.`,
+          });
+        }
         const result = await this.orchestrator.onboardingMachine.activateOrganization(body.sessionId);
+        this.broadcastSseEvent(
+          "state_machine:transition",
+          { machine: "OnboardingStateMachine", trigger: "activateOrganization", sessionId: body.sessionId, companyId, timestamp: Date.now() },
+          companyId
+        );
         return this.sendJson(req, res, result.success ? 200 : 400, result);
       } catch (err: any) {
-        return this.sendJson(req, res, 400, { success: false, error: err.message });
+        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
       }
     }
 
@@ -2771,29 +4359,27 @@ export class SystemHttpServer {
     // ─────────────────────────────────────────────────────────────────────────────
     // CATEGORY 9: ERP SYNCHRONIZATION & MODEL CONTEXT PROTOCOL (MCP) APIS
     // ─────────────────────────────────────────────────────────────────────────────
-    if (pathname === "/api/integrations/erp/sync" && method === "POST") {
+    if (
+      (pathname === "/api/integrations/oauth/connect" ||
+        pathname === "/api/integrations/oauth/authorize" ||
+        pathname === "/api/integrations/oauth/start") &&
+      (method === "GET" || method === "POST")
+    ) {
       try {
-        const body = await this.parseBody(req);
+        const body = method === "POST" ? await this.parseBody(req).catch(() => ({})) : {};
         const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
-        const systemType = body.systemType || "ERPNEXT";
-
-        const checkpoint = await ErpSyncRepo.recordSyncCheckpoint({
-          companyId,
-          systemType,
-          entityType: "PAYMENT_ENTRY",
-          lastSyncedDocumentId: body.invoiceId || `PAY_${Date.now()}`,
-          status: "SUCCESS",
-          threeWayMatchVerified: true,
-          txHash: body.txHash,
-          invoiceId: body.invoiceId,
-        });
-
+        const provider = String(body.provider || url.searchParams.get("provider") || "GOOGLE_WORKSPACE")
+          .trim()
+          .toUpperCase();
+        const state = this.generateOAuthState(companyId, provider);
+        const callbackUrl = `http://${req.headers.host || `localhost:${this.port}`}/api/integrations/oauth/callback`;
         return this.sendJson(req, res, 200, {
           success: true,
           companyId,
-          systemType,
-          checkpoint,
-          status: "SYNCED",
+          provider,
+          state,
+          expiresInSeconds: Math.floor(OAUTH_STATE_TTL_MS / 1000),
+          callbackUrl,
         });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -2829,49 +4415,6 @@ export class SystemHttpServer {
       }
     }
 
-    if (pathname === "/api/integrations/connectors" && method === "GET") {
-      try {
-        const companyId = resolveTenantId(url.searchParams.get("companyId"));
-        const tokens = await TenantOAuthRepo.listTokensByCompany(companyId);
-        const tokenMap = new Map(tokens.map((t) => [t.provider, t]));
-
-        const KNOWN_PROVIDERS = [
-          { provider: "GOOGLE_WORKSPACE", name: "Google Workspace (Drive & Gmail MCP)", category: "MCP" },
-          { provider: "MICROSOFT_365", name: "Microsoft 365 (OneDrive & Excel MCP)", category: "MCP" },
-          { provider: "ERPNEXT_KEY", name: "ERPNext Accounting", category: "ERP" },
-          { provider: "ODOO_SESSION", name: "Odoo Enterprise", category: "ERP" },
-          { provider: "AWS_STS_ROLE", name: "AWS Cloud Infrastructure Billing", category: "SAAS" },
-          { provider: "STRIPE_RESTRICTED", name: "Stripe Billing & Subscriptions", category: "SAAS" },
-          { provider: "GITHUB_ENTERPRISE", name: "GitHub Enterprise", category: "SAAS" },
-          { provider: "OPENAI_ADMIN", name: "OpenAI Platform & APIs", category: "SAAS" },
-          { provider: "DATADOG_API", name: "Datadog Cloud Monitoring", category: "SAAS" },
-          { provider: "GCP_SERVICE_ACCOUNT", name: "Google Cloud Platform", category: "SAAS" },
-          { provider: "AZURE_SERVICE_PRINCIPAL", name: "Microsoft Azure Cloud", category: "SAAS" },
-          { provider: "FIGMA_ADMIN", name: "Figma Enterprise", category: "SAAS" },
-          { provider: "SNOWFLAKE_JWT", name: "Snowflake Data Cloud", category: "SAAS" },
-          { provider: "TWILIO_AUTH", name: "Twilio Communications", category: "SAAS" },
-        ];
-
-        const connectors = KNOWN_PROVIDERS.map((p) => {
-          const t = tokenMap.get(p.provider);
-          return {
-            provider: p.provider,
-            name: p.name,
-            category: p.category,
-            status: t ? "CONNECTED" : "DISCONNECTED",
-            connectedAt: t?.created_at,
-            scope: t?.token_scope,
-            hasRefreshToken: Boolean(t?.refresh_token_encrypted),
-          };
-        });
-
-        return this.sendJson(req, res, 200, { success: true, companyId, count: connectors.length, data: connectors });
-      } catch (err: any) {
-        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
-        return this.sendJson(req, res, status, { success: false, error: err.message });
-      }
-    }
-
     if (pathname === "/api/integrations/credentials" && method === "POST") {
       try {
         const body = await this.parseBody(req);
@@ -2886,8 +4429,8 @@ export class SystemHttpServer {
         const record = await TenantOAuthRepo.storeToken({
           company_id: companyId,
           provider,
-          access_token_encrypted: accessToken,
-          refresh_token_encrypted: body.refreshToken || null,
+          access_token_encrypted: encryptSecret(String(accessToken)),
+          refresh_token_encrypted: body.refreshToken ? encryptSecret(String(body.refreshToken)) : null,
           token_scope: body.scope || null,
           expires_at: body.expiresAt ? new Date(body.expiresAt) : null,
           session_metadata: body.metadata || {},
@@ -2906,69 +4449,13 @@ export class SystemHttpServer {
       }
     }
 
-    if (pathname === "/api/integrations/oauth/callback" && (method === "GET" || method === "POST")) {
-      try {
-        const body = method === "POST" ? await this.parseBody(req).catch(() => ({})) : {};
-        const code = url.searchParams.get("code") || body.code;
-        const provider = url.searchParams.get("provider") || body.provider || "GOOGLE_WORKSPACE";
-        const companyId = resolveTenantId(url.searchParams.get("companyId") || body.companyId);
-
-        if (!code) {
-          return this.sendJson(req, res, 400, { success: false, error: "Missing authorization 'code'." });
-        }
-
-        const stored = await TenantOAuthRepo.storeToken({
-          company_id: companyId,
-          provider,
-          access_token_encrypted: code,
-          token_scope: url.searchParams.get("scope") || body.scope || "default",
-          session_metadata: { oauthCodeFlow: true, timestamp: Date.now() },
-        });
-
-        return this.sendJson(req, res, 200, {
-          success: true,
-          companyId,
-          provider: stored.provider,
-          status: "CONNECTED",
-          message: `OAuth callback completed successfully for ${stored.provider}.`,
-        });
-      } catch (err: any) {
-        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
-        return this.sendJson(req, res, status, { success: false, error: err.message });
-      }
-    }
-
-    if (pathname.startsWith("/api/integrations/connectors/") && method === "DELETE") {
-      try {
-        const parts = pathname.split("/");
-        const provider = parts[4];
-        const companyId = resolveTenantId(url.searchParams.get("companyId"));
-
-        if (!provider) {
-          return this.sendJson(req, res, 400, { success: false, error: "Missing 'provider'." });
-        }
-
-        const deleted = await TenantOAuthRepo.deleteToken(companyId, provider);
-        return this.sendJson(req, res, 200, {
-          success: true,
-          companyId,
-          provider,
-          disconnected: deleted,
-          status: "DISCONNECTED",
-        });
-      } catch (err: any) {
-        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
-        return this.sendJson(req, res, status, { success: false, error: err.message });
-      }
-    }
-
     // ─────────────────────────────────────────────────────────────────────────────
     // CATEGORY 10: SYSTEM GOVERNANCE, CIRCUIT BREAKERS & POLICIES APIS
     // ─────────────────────────────────────────────────────────────────────────────
     if (pathname === "/api/governance/readiness" && method === "GET") {
       try {
         const companyId = resolveTenantId(url.searchParams.get("companyId"));
-        const report = await this.productionReadinessService.auditProductionReadiness();
+        const report = await this.productionReadinessService.auditProductionReadiness(companyId);
         return this.sendJson(req, res, 200, { success: true, companyId, report });
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -2982,36 +4469,78 @@ export class SystemHttpServer {
       }
       try {
         const body = await this.parseBody(req);
+        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
         const reason = body.reason || "Manual emergency shutdown triggered by administrator.";
-        ProductionReadinessService.triggerCircuitBreaker(reason);
+        const triggeredAt = new Date().toISOString();
+        const actor = auth.session?.operatorId || auth.user?.user_id || "ADMIN";
+        await ProductionReadinessService.triggerCircuitBreaker(reason, actor);
+        this.broadcastSseEvent(
+          "circuit_breaker:tripped",
+          {
+            active: true,
+            companyId,
+            reason,
+            triggeredAt,
+            actor,
+          },
+          companyId
+        );
         return this.sendJson(req, res, 200, {
           success: true,
+          companyId,
           circuitBreaker: {
             active: true,
             reason,
-            triggeredAt: new Date().toISOString(),
+            triggeredAt,
           },
         });
       } catch (err: any) {
-        return this.sendJson(req, res, 400, { success: false, error: err.message });
+        const status = err.message?.startsWith("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
       }
     }
 
     if (pathname === "/api/governance/circuit-breaker/disarm" && method === "POST") {
-      if (auth.role === "AUDITOR_VIEWER") {
-        return this.sendJson(req, res, 403, { success: false, error: "FORBIDDEN: Read-only Auditor role cannot disarm circuit breaker." });
+      if (auth.role !== "OWNER" && auth.role !== "CFO" && auth.role !== "MASTER_ADMIN") {
+        return this.sendJson(req, res, 403, {
+          success: false,
+          error: "FORBIDDEN: Only Owners, CFOs, and Master Admins can disarm the emergency circuit breaker.",
+        });
       }
       try {
-        ProductionReadinessService.disarmCircuitBreaker();
+        const body = await this.parseBody(req);
+        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
+        const clearanceCode = typeof body?.clearanceCode === "string" ? body.clearanceCode.trim() : "";
+        if (!clearanceCode) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "VALIDATION_ERROR: 'clearanceCode' is required to disarm the emergency circuit breaker.",
+          });
+        }
+        const disarmedAt = new Date().toISOString();
+        const adminIdentifier = auth.user?.email || auth.user?.user_id || auth.session?.operatorId || "admin";
+        await ProductionReadinessService.disarmCircuitBreaker(adminIdentifier, clearanceCode);
+        this.broadcastSseEvent(
+          "circuit_breaker:disarmed",
+          {
+            active: false,
+            companyId,
+            disarmedAt,
+            actor: adminIdentifier,
+          },
+          companyId
+        );
         return this.sendJson(req, res, 200, {
           success: true,
+          companyId,
           circuitBreaker: {
             active: false,
-            disarmedAt: new Date().toISOString(),
+            disarmedAt,
           },
         });
       } catch (err: any) {
-        return this.sendJson(req, res, 400, { success: false, error: err.message });
+        const status = err.message?.startsWith("FORBIDDEN") || err.message?.includes("FORBIDDEN") ? 403 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
       }
     }
 
@@ -3027,6 +4556,12 @@ export class SystemHttpServer {
     }
 
     if (pathname === "/api/governance/policies" && method === "PUT") {
+      if (auth.role !== "OWNER" && auth.role !== "CFO" && auth.role !== "MASTER_ADMIN") {
+        return this.sendJson(req, res, 403, {
+          success: false,
+          error: "FORBIDDEN: Only Owners, CFOs, and Master Admins can update governance policies.",
+        });
+      }
       try {
         const body = await this.parseBody(req);
         const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
@@ -3044,26 +4579,8 @@ export class SystemHttpServer {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // CATEGORY 12: WEBHOOKS & EXTERNAL EVENT INGRESS APIS
+    // CATEGORY 12: OPERATIONAL STATE MACHINE TRIGGERS & DISBURSALS
     // ─────────────────────────────────────────────────────────────────────────────
-    if ((pathname === "/api/webhooks/ingest" || pathname === "/api/invoices/inbound") && method === "POST") {
-      try {
-        const body = await this.parseBody(req);
-        const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
-        if (body.accountId) {
-          const acc = await TreasuryAccountsRepo.getAccountById(body.accountId);
-          if (!acc || (acc.company_id && acc.company_id !== companyId)) {
-            return this.sendJson(req, res, 403, { success: false, error: `FORBIDDEN: Account '${body.accountId}' does not belong to active tenant.` });
-          }
-        }
-        const result = await this.orchestrator.onInboundInvoice({ ...body, companyId });
-        return this.sendJson(req, res, result.success ? 200 : 400, result);
-      } catch (err: any) {
-        const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
-        return this.sendJson(req, res, status, { success: false, error: err.message });
-      }
-    }
-
     if (pathname === "/api/events/balance-mutation" && method === "POST") {
       try {
         const body = await this.parseBody(req);
@@ -3075,6 +4592,11 @@ export class SystemHttpServer {
           }
         }
         const result = await this.orchestrator.onBalanceMutation({ ...body, companyId });
+        this.broadcastSseEvent(
+          "state_machine:transition",
+          { machine: "YieldRebalancingStateMachine", trigger: "onBalanceMutation", companyId, accountId: body.accountId, result, timestamp: Date.now() },
+          companyId
+        );
         return this.sendJson(req, res, result.success ? 200 : 400, result);
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -3086,14 +4608,38 @@ export class SystemHttpServer {
       try {
         const body = await this.parseBody(req);
         const companyId = resolveTenantId(body.companyId || url.searchParams.get("companyId"));
-        const liability = body.liability;
-        if (liability?.accountId) {
-          const acc = await TreasuryAccountsRepo.getAccountById(liability.accountId);
-          if (!acc || (acc.company_id && acc.company_id !== companyId)) {
-            return this.sendJson(req, res, 403, { success: false, error: `FORBIDDEN: Liability account '${liability.accountId}' does not belong to active tenant.` });
+        let liability = body.liability;
+        if (!liability && body.liabilityId) {
+          liability = await LiabilityRepo.getLiabilityById(body.liabilityId);
+          if (!liability) {
+            return this.sendJson(req, res, 404, {
+              success: false,
+              error: `Liability '${body.liabilityId}' not found.`,
+            });
           }
         }
+        if (!liability) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "VALIDATION_ERROR: Either 'liability' or 'liabilityId' is required.",
+          });
+        }
+        const liabAccountId = liability.accountId || liability.account_id;
+        if (liabAccountId) {
+          const acc = await TreasuryAccountsRepo.getAccountById(liabAccountId);
+          if (!acc || (acc.company_id && acc.company_id !== companyId)) {
+            return this.sendJson(req, res, 403, { success: false, error: `FORBIDDEN: Liability account '${liabAccountId}' does not belong to active tenant.` });
+          }
+        }
+        if (liability.company_id && liability.company_id !== companyId) {
+          return this.sendJson(req, res, 403, { success: false, error: `FORBIDDEN: Liability does not belong to active tenant.` });
+        }
         const result = await this.orchestrator.onDueLiabilityDisbursal(liability);
+        this.broadcastSseEvent(
+          "state_machine:transition",
+          { machine: "LiabilityDisbursalStateMachine", trigger: "onDueLiabilityDisbursal", companyId, liabilityId: liability.liability_id || liability.liabilityId, result, timestamp: Date.now() },
+          companyId
+        );
         return this.sendJson(req, res, result.success ? 200 : 400, result);
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -3112,6 +4658,11 @@ export class SystemHttpServer {
           }
         }
         const result = await this.orchestrator.onAdHocPaymentRequest({ ...body, companyId });
+        this.broadcastSseEvent(
+          "state_machine:transition",
+          { machine: "AdHocPaymentStateMachine", trigger: "onAdHocPaymentRequest", companyId, accountId: body.accountId, result, timestamp: Date.now() },
+          companyId
+        );
         return this.sendJson(req, res, result.success ? 200 : 400, result);
       } catch (err: any) {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
@@ -3201,67 +4752,6 @@ export class SystemHttpServer {
         const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
         return this.sendJson(req, res, status, { success: false, error: err.message });
       }
-    }
-
-    if ((pathname === "/api/webhooks/circle" || pathname === "/api/webhooks/circle-mint") && method === "POST") {
-      const body = await this.parseBody(req);
-      const eventType = body.type || body.eventType;
-
-      if (eventType === "payout.paid" || eventType === "payouts.complete") {
-        const payoutId = body.data?.id || body.payoutId;
-        if (payoutId) {
-          await FiatPayoutRepo.confirmPayoutSettlement(payoutId);
-        }
-        return this.sendJson(req, res, 200, { success: true, event: eventType, status: "SETTLED" });
-      } else if (eventType === "transfer.complete" || eventType === "payments.paid" || eventType === "deposits.complete") {
-        const trackingMemo = body.data?.trackingMemo || body.trackingMemo || body.data?.reference || `MINT_${Date.now()}`;
-        const amount = parseFloat(body.data?.amount?.amount || body.amountUsdc || body.amount || "0");
-        const accountId = body.accountId || body.data?.accountId || "acc_primary";
-        if (amount > 0) {
-          await this.accountFundingService.reconcileDeposit({
-            accountId,
-            amountUsdc: amount,
-            depositReference: trackingMemo,
-            method: "FIAT_FEDWIRE",
-            sourceInstitution: "Circle Mint Webhook",
-          });
-
-          try {
-            await this.orchestrator.yieldMachine.recalculateForAccount(accountId);
-          } catch {}
-        }
-        return this.sendJson(req, res, 200, { success: true, event: eventType, status: "DEPOSIT_RECONCILED", accountId, amountUsdc: amount });
-      }
-
-      return this.sendJson(req, res, 200, { success: true, received: true });
-    }
-
-    if (pathname === "/api/webhooks/bank" && method === "POST") {
-      const body = await this.parseBody(req);
-      const status = body.status || "SETTLED";
-      const trackingMemo = body.trackingMemo || body.transactionId || `BANK_WIRE_${Date.now()}`;
-      const amount = parseFloat(body.amountUsdc || body.amount || "0");
-      const accountId = body.accountId || "acc_primary";
-
-      if (status === "SETTLED" && amount > 0) {
-        await this.fiatFundingService.recordFiatDeposit({
-          accountId,
-          amountUsdc: amount,
-          depositReference: trackingMemo,
-          sourceBank: body.sourceBank || "Commercial Partner Bank",
-        });
-
-        try {
-          await this.orchestrator.yieldMachine.recalculateForAccount(accountId);
-        } catch {}
-      }
-
-      return this.sendJson(req, res, 200, {
-        success: true,
-        eventId: body.eventId || `EV_${Date.now()}`,
-        status: "RECONCILED",
-        trackingMemo,
-      });
     }
 
     return this.sendJson(req, res, 404, { error: "NOT_FOUND", pathname });

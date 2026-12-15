@@ -2,6 +2,7 @@ import { DbClient } from "../dbClient.js";
 
 export interface ErpSyncRecord {
   sync_id: string;
+  company_id?: string;
   system_type: "ERPNEXT" | "ODOO";
   account_id?: string;
   entity_type: "PURCHASE_INVOICE" | "PAYMENT_ENTRY" | "PURCHASE_ORDER" | "STOCK_PICKING";
@@ -110,8 +111,17 @@ export class ErpSyncRepo {
   }
 
   public static async getLatestSyncCheckpoint(companyId?: string): Promise<ErpSyncRecord | null> {
-    const text = `SELECT * FROM erp_sync_state ORDER BY updated_at DESC LIMIT 1;`;
-    const result = await DbClient.query<ErpSyncRecord>(text);
+    const normalizedCompanyId = typeof companyId === "string" ? companyId.trim() : "";
+    if (!normalizedCompanyId) {
+      return null;
+    }
+    const text = `
+      SELECT * FROM erp_sync_state
+      WHERE company_id = $1
+      ORDER BY updated_at DESC
+      LIMIT 1;
+    `;
+    const result = await DbClient.query<ErpSyncRecord>(text, [normalizedCompanyId]);
     return result.rows.length > 0 ? result.rows[0] : null;
   }
 }

@@ -168,11 +168,17 @@ export class AutonomousSchedulerService {
           const key = `${disc.vendorId}:${disc.amountUsdc}`;
           if (!existingTitles.has(key)) {
             // Verify or auto-register vendor allowlist (Rule 3)
-            let vendor = await VendorMasterRepo.getVendorById(disc.vendorId);
+            let vendor = await VendorMasterRepo.getVendorById(disc.vendorId, job.company_id);
+            if (vendor && vendor.company_id && vendor.company_id !== job.company_id) {
+              throw new Error(
+                `Tenant conflict: vendor '${disc.vendorId}' belongs to organization '${vendor.company_id}', not '${job.company_id}'.`
+              );
+            }
             if (!vendor) {
               const addrHex = (disc.payoutAddress.startsWith("0x") ? disc.payoutAddress : `0x${disc.payoutAddress}`) as `0x${string}`;
-              await VendorMasterRepo.registerVendor({
+              vendor = await VendorMasterRepo.registerVendor({
                 vendor_id: disc.vendorId,
+                company_id: job.company_id,
                 name: disc.vendorName,
                 verified_payout_address: addrHex,
                 verified_by_admin: "AUTONOMOUS_APP_POLLER",
@@ -190,6 +196,7 @@ export class AutonomousSchedulerService {
                 this.swarm.sessionId,
                 {
                   accountId: primaryAccountId,
+                  companyId: job.company_id,
                   vendorId: disc.vendorId,
                   invoiceId: disc.invoiceId || `INV-AUTO-${Date.now()}`,
                   amountUsdc: disc.amountUsdc.toString(),
@@ -240,6 +247,7 @@ export class AutonomousSchedulerService {
 
         await AuditLogRepo.appendAuditLog({
           account_id: primaryAccountId,
+          company_id: job.company_id,
           action_type: "APP_POLL_COMPLETED",
           amount_usdc: 0,
           is_autonomous: true,
@@ -310,7 +318,7 @@ export class AutonomousSchedulerService {
             eventType: "AGENT_DELIBERATION" as any,
             role: "assistant",
             content: `Autonomous settlement for ${liab.title} DENIED. Violations: ${complianceResult.violations?.join("; ")}`,
-            metadata: { liabilityId: liab.liability_id, decision: complianceResult },
+            metadata: { liabilityId: liab.liability_id, companyId, decision: complianceResult },
           });
           continue;
         }
@@ -325,7 +333,7 @@ export class AutonomousSchedulerService {
             eventType: "SPRS_ESCALATION" as any,
             role: "assistant",
             content: `Disbursal for ${liab.title} escalated to human dual-key authorization (SPRS Request ID: ${complianceResult.sprsRequestId}).`,
-            metadata: { liabilityId: liab.liability_id, sprsRequestId: complianceResult.sprsRequestId },
+            metadata: { liabilityId: liab.liability_id, companyId, sprsRequestId: complianceResult.sprsRequestId },
           });
           continue;
         }
@@ -356,6 +364,7 @@ export class AutonomousSchedulerService {
           try {
             await this.swarm.witnessAgent.recordSettlementVoucher(this.swarm.sessionId, {
               accountId: primaryAccount ? primaryAccount.account_id : liab.account_id,
+              companyId,
               documentRef: liab.title,
               debitAccount: "5000_OPEX_VENDOR",
               creditAccount: "1000_TREASURY_USDC",
@@ -397,7 +406,9 @@ export class AutonomousSchedulerService {
         try {
           await this.swarm.sentinelAgent.evaluateLiquidityAndSweep(
             this.swarm.sessionId,
-            acc.account_id
+            acc.account_id,
+            undefined,
+            acc.company_id
           );
         } catch (sentinelErr: any) {
           // Expected when balance is within hysteresis band or safe-to-invest is 0

@@ -16,7 +16,7 @@ import { UniversalDisbursalIntent, UniversalDisbursalExecutionResult } from "./t
 export const ARC_USDC_PREDEPLOY = "0x3600000000000000000000000000000000000000" as const;
 
 export const ERC3009_ABI = parseAbi([
-  "function receiveWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s) external",
+  "function transferWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s) external",
   "function authorizationState(address authorizer, bytes32 nonce) external view returns (bool)",
 ]);
 
@@ -66,7 +66,7 @@ export class Erc3009AuthorizationRail {
     };
 
     const types = {
-      ReceiveWithAuthorization: [
+      TransferWithAuthorization: [
         { name: "from", type: "address" },
         { name: "to", type: "address" },
         { name: "value", type: "uint256" },
@@ -79,7 +79,7 @@ export class Erc3009AuthorizationRail {
     return {
       domain,
       types,
-      primaryType: "ReceiveWithAuthorization" as const,
+      primaryType: "TransferWithAuthorization" as const,
       message: payload,
     };
   }
@@ -89,22 +89,26 @@ export class Erc3009AuthorizationRail {
    * Backed by PostgreSQL Erc3009Repo for persistent nonce replay defense.
    */
   public async execute(
-    intent: UniversalDisbursalIntent,
+    intent: UniversalDisbursalIntent & { erc3009Authorization?: Partial<Erc3009AuthorizationPayload> },
     allocations: Array<{ accountId: string; amountUsdc: number; isPrimary: boolean }>,
     authorization?: Partial<Erc3009AuthorizationPayload>
   ): Promise<UniversalDisbursalExecutionResult> {
+    const effectiveAuth = authorization ?? intent.erc3009Authorization;
     const nowSec = Math.floor(Date.now() / 1000);
-    const valueBigInt = BigInt(Math.floor(intent.amountUsdc * 1_000_000));
+    const valueBigInt =
+      effectiveAuth?.value !== undefined
+        ? BigInt(effectiveAuth.value)
+        : BigInt(Math.floor(intent.amountUsdc * 1_000_000));
     if (!intent.payoutAddress || !intent.payoutAddress.startsWith("0x")) {
       throw new Error(`[Erc3009AuthorizationRail] INVALID_PAYOUT_ADDRESS: Rail 3 requires a valid 0x destination address. Received: '${intent.payoutAddress}'`);
     }
     const toAddress = getAddress(intent.payoutAddress) as `0x${string}`;
 
     const defaultSender = (this.executor ? this.executor.getAddress() : (process.env.TEST_ADMIN_ADDRESS as `0x${string}`) || "0x90F79bf6EB2c4f870365E785982E1f101E93b906");
-    const fromAddress = authorization?.from ? getAddress(authorization.from) : getAddress(defaultSender);
+    const fromAddress = effectiveAuth?.from ? getAddress(effectiveAuth.from) : getAddress(defaultSender);
 
     // Generate or use deterministic 32-byte nonce
-    const nonce = authorization?.nonce || (`0x${crypto.createHash("sha256").update(`NONCE:${intent.intentId}:${intent.primaryAccountId}:${nowSec}`).digest("hex")}` as `0x${string}`);
+    const nonce = effectiveAuth?.nonce || (`0x${crypto.createHash("sha256").update(`NONCE:${intent.intentId}:${intent.primaryAccountId}:${nowSec}`).digest("hex")}` as `0x${string}`);
 
     // Invariant 1: Persistent Nonce Replay Protection via PostgreSQL
     const isExecuted = await Erc3009Repo.isNonceExecuted(nonce);
@@ -123,8 +127,10 @@ export class Erc3009AuthorizationRail {
     }
 
     // Invariant 2: Time window validation (validAfter <= now <= validBefore)
-    const validAfter = authorization?.validAfter ?? nowSec - 300; // default 5m ago
-    const validBefore = authorization?.validBefore ?? nowSec + 86400 * 7; // default 7d ahead
+    const validAfter =
+      effectiveAuth?.validAfter !== undefined ? Number(effectiveAuth.validAfter) : nowSec - 300; // default 5m ago
+    const validBefore =
+      effectiveAuth?.validBefore !== undefined ? Number(effectiveAuth.validBefore) : nowSec + 86400 * 7; // default 7d ahead
 
     if (nowSec < validAfter) {
       return {
@@ -154,9 +160,9 @@ export class Erc3009AuthorizationRail {
       };
     }
 
-    let v = authorization?.v;
-    let r = authorization?.r;
-    let s = authorization?.s;
+    let v = effectiveAuth?.v !== undefined ? Number(effectiveAuth.v) : undefined;
+    let r = effectiveAuth?.r;
+    let s = effectiveAuth?.s;
 
     if (v === undefined || !r || !s) {
       if (process.env.NODE_ENV === "test" && process.env.ENABLE_MOCKS === "true") {
@@ -199,7 +205,7 @@ export class Erc3009AuthorizationRail {
       const execution = await (this.executor ?? new ArcTransactionExecutor()).execute({
         targetContract: this.usdcAddress,
         abi: ERC3009_ABI,
-        functionName: "receiveWithAuthorization",
+        functionName: "transferWithAuthorization",
         args: [fromAddress, toAddress, valueBigInt, BigInt(validAfter), BigInt(validBefore), nonce, v, r, s],
         idempotencyKey: nonce,
       });
@@ -218,7 +224,7 @@ export class Erc3009AuthorizationRail {
           allocations,
           authorizationNonce: nonce,
           executionTimestamp: new Date().toISOString(),
-          error: `ERC-3009 receiveWithAuthorization contract execution failed: ${err.message}`,
+          error: `ERC-3009 transferWithAuthorization contract execution failed: ${err.message}`,
         };
       }
     }

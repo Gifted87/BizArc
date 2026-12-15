@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useTreasury } from "../context/TreasuryContext";
 import { Button, Field, UsdcInput, Select, Banner } from "../primitives";
 import { formatUsdc, isUsdc } from "../money";
@@ -7,8 +7,14 @@ export function SweepModal({ onClose }: { onClose: () => void }) {
   const { accounts, sweepExcessLiquidity, recallLiquidity, circuitBreakerTripped } = useTreasury();
 
   const [mode, setMode] = useState<"SWEEP" | "RECALL">("SWEEP");
-  const [accountId, setAccountId] = useState("acc_treasury");
+  const [accountId, setAccountId] = useState(accounts[0]?.accountId || "");
   const [amountUsdc, setAmountUsdc] = useState("25000.000000");
+
+  useEffect(() => {
+    if (!accountId && accounts[0]?.accountId) {
+      setAccountId(accounts[0].accountId);
+    }
+  }, [accounts, accountId]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string>();
   const [success, setSuccess] = useState<string>();
@@ -21,6 +27,9 @@ export function SweepModal({ onClose }: { onClose: () => void }) {
     setSuccess(undefined);
 
     try {
+      if (!accountId) {
+        throw new Error("Open an operating account first.");
+      }
       if (!isUsdc(amountUsdc) || parseFloat(amountUsdc) <= 0) {
         throw new Error("Enter a valid positive USDC amount with max 6 decimals.");
       }

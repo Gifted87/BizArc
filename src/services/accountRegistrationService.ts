@@ -1,4 +1,3 @@
-import crypto from "crypto";
 import { PublicClient, WalletClient } from "viem";
 import { PolicyLoader } from "../config/policyLoader.js";
 import { TreasuryAccountsRepo, TreasuryAccountRecord } from "../database/repos/treasuryAccountsRepo.js";
@@ -6,6 +5,7 @@ import { CentralTreasuryYieldVaultService } from "../contracts/centralTreasuryYi
 import { CentralTreasuryYieldVaultABI } from "../contracts/artifacts.js";
 import { ViemWalletAdapter } from "../foundation/wallets/viemWalletAdapter.js";
 import { ArcClientManager } from "../foundation/arc/client.js";
+import { CircleWalletService } from "../foundation/wallets/circleWalletService.js";
 
 export interface AccountRegistrationStatus {
   accountId: string;
@@ -20,13 +20,6 @@ export interface AccountRegistrationStatus {
   minOperatingFloorUsdc: number;
   safetyBufferRatio: number;
 }
-
-export const DEFAULT_PRODUCTION_ACCOUNT_WALLETS: Record<string, `0x${string}`> = {
-  acc_engineering: "0x1111111111111111111111111111111111111101",
-  acc_payroll: "0x2222222222222222222222222222222222222202",
-  acc_general_treasury: "0x3333333333333333333333333333333333333303",
-  acc_marketing: "0x4444444444444444444444444444444444444404",
-};
 
 export class AccountRegistrationService {
   private vaultService?: CentralTreasuryYieldVaultService;
@@ -64,13 +57,28 @@ export class AccountRegistrationService {
     const customWallets = options?.customWallets ?? {};
 
     const syncedRecords: TreasuryAccountRecord[] = [];
+    const circleWallets = new CircleWalletService();
 
     for (const acc of activeProfile.operating_accounts) {
-      const walletAddress =
+      let resolvedAddress: string | undefined =
         customWallets[acc.account_id] ||
-        (process.env[`WALLET_${acc.account_id.toUpperCase()}`] as `0x${string}`) ||
-        DEFAULT_PRODUCTION_ACCOUNT_WALLETS[acc.account_id] ||
-        (`0x${crypto.createHash("sha256").update(acc.account_id).digest("hex").slice(0, 40)}` as `0x${string}`);
+        process.env[`WALLET_${acc.account_id.toUpperCase()}`];
+
+      if (!resolvedAddress && circleWallets.isConfigured()) {
+        const provisioned = await circleWallets.createWallet({
+          refId: acc.account_id,
+          name: acc.name,
+        });
+        resolvedAddress = provisioned.address;
+      }
+
+      if (!resolvedAddress || !/^0x[a-fA-F0-9]{40}$/.test(resolvedAddress.trim())) {
+        throw new Error(
+          `CUSTODY_WALLET_REQUIRED: Account '${acc.account_id}' requires a valid 0x... wallet address or configured Circle Developer-Controlled Wallet credentials.`
+        );
+      }
+
+      const walletAddress = resolvedAddress.trim().toLowerCase() as `0x${string}`;
 
       const record = await TreasuryAccountsRepo.upsertAccount({
         account_id: acc.account_id,

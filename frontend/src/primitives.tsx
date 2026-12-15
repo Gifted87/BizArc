@@ -52,13 +52,10 @@ export const Panel = ({
   tone?: Tone;
   children: ReactNode;
 }) => (
-  <section className="bz-panel">
-    {(title || actions) && (
   <section className="bz-panel" data-tone={tone}>
     {(title || actions || action) && (
       <header>
         <h3>{title}</h3>
-        {actions}
         {actions ?? action}
       </header>
     )}
@@ -106,12 +103,13 @@ export function UsdcInput({
   value,
   onChange,
   describedBy,
+  disabled,
 }: {
   id?: string;
   value: string;
-  onChange: (v: string, valid: boolean) => void;
   onChange: (v: string, valid?: boolean) => void;
   describedBy?: string;
+  disabled?: boolean;
 }) {
   const bad = value !== "" && !isUsdc(value);
   return (
@@ -122,6 +120,7 @@ export function UsdcInput({
         className="bz-input"
         inputMode="decimal"
         value={value}
+        disabled={disabled}
         aria-invalid={bad}
         aria-describedby={describedBy}
         placeholder="0.000000"
@@ -139,17 +138,20 @@ export function Select<T extends string>({
   value,
   onChange,
   options,
+  disabled,
 }: {
   id?: string;
   value: T;
   onChange: (v: T) => void;
   options: { value: T; label: string }[];
+  disabled?: boolean;
 }) {
   return (
     <select
       id={id}
       className="bz-input"
       value={value}
+      disabled={disabled}
       onChange={e => onChange(e.target.value as T)}
     >
       {options.map(o => (
@@ -165,18 +167,23 @@ export function Switch({
   checked,
   onChange,
   label,
+  disabled,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   label: string;
+  disabled?: boolean;
 }) {
   return (
-    <label className="bz-switch">
+    <label className="bz-switch" style={disabled ? { opacity: 0.6, cursor: "not-allowed" } : undefined}>
       <button
         type="button"
         role="switch"
         aria-checked={checked}
-        onClick={() => onChange(!checked)}
+        disabled={disabled}
+        onClick={() => {
+          if (!disabled) onChange(!checked);
+        }}
       />
       <span>{label}</span>
     </label>
@@ -359,7 +366,6 @@ export function CopyChip({
   label?: string;
 }) {
   const [done, setDone] = useState(false);
-  const safeVal = value || "";
   const safeVal = value || text || "";
   const short = safeVal.length > 20 ? `${safeVal.slice(0, 8)}…${safeVal.slice(-6)}` : safeVal;
   return (

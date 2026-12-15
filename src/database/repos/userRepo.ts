@@ -10,16 +10,25 @@ export interface UserRecord {
   is_system_admin: boolean;
   mfa_enabled: boolean;
   mfa_secret?: string;
+  mfa_pending_secret?: string;
   status: "ACTIVE" | "LOCKED" | "DEACTIVATED";
   created_at?: Date;
   updated_at?: Date;
 }
 
-export type SafeUserRecord = Omit<UserRecord, "password_hash" | "mfa_secret">;
+export type SafeUserRecord = Omit<
+  UserRecord,
+  "password_hash" | "mfa_secret" | "mfa_pending_secret"
+>;
 
 export class UserRepo {
   public static toSafeUser(user: UserRecord): SafeUserRecord {
-    const { password_hash, mfa_secret, ...safe } = user;
+    const {
+      password_hash: _passwordHash,
+      mfa_secret: _mfaSecret,
+      mfa_pending_secret: _mfaPendingSecret,
+      ...safe
+    } = user;
     return safe;
   }
 

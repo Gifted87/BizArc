@@ -1,23 +1,22 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from "react";
+import React, {
+  createContext,
+  useContext,
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from "react";
 import * as T from "../types";
 import { treasuryApi } from "../api/treasuryApi";
-import {
-  ACCOUNTS as INITIAL_ACCOUNTS,
-  LIABILITIES as INITIAL_LIABILITIES,
-  SPR_PENDING_ALL as INITIAL_PENDING_SPRS,
-  SPR_DECIDED as INITIAL_DECIDED_SPRS,
-  JOURNAL as INITIAL_JOURNAL,
-  JOURNAL_BROKEN,
-  AUDIT as INITIAL_AUDIT,
-  COMPANY,
-  ME,
-  MEMBERSHIPS,
-  NOTIFICATIONS as INITIAL_NOTIFICATIONS,
-  hex,
-} from "../fixtures";
-import { toMicro, fromMicro, sumUsdc } from "../money";
+import { apiRequest } from "../api/httpClient";
+import { useSseBridge, type SseNotification, type SseStatus } from "../api/sseBridge";
+import { useTheme } from "./ThemeContext";
+import { useAuth } from "./AuthContext";
+import { toMicro, fromMicro, sumUsdc, isUsdc } from "../money";
 
-interface TreasuryContextType {
+export interface TreasuryContextType {
   theme: "light" | "dark";
   setTheme: (t: "light" | "dark") => void;
   toggleTheme: () => void;
@@ -59,22 +58,39 @@ interface TreasuryContextType {
   journal: T.JournalVoucher[];
   isChainTampered: boolean;
   toggleChainTamper: () => void;
-  appendJournalVoucher: (voucher: Omit<T.JournalVoucher, "sequenceId" | "previousHash" | "currentHash">) => void;
+  appendJournalVoucher: (
+    voucher: Omit<T.JournalVoucher, "sequenceId" | "previousHash" | "currentHash">
+  ) => void;
 
   // Circuit Breaker
   circuitBreakerTripped: boolean;
   circuitBreakerReason?: string;
   tripCircuitBreaker: (reason: string) => Promise<void>;
-  resetCircuitBreaker: () => Promise<void>;
+  disarmCircuitBreaker: (clearanceCode: string) => Promise<{ success: boolean; error?: string }>;
+  resetCircuitBreaker: (clearanceCode?: string) => Promise<void>;
 
   // Swarm & Yield Operations
   sweepExcessLiquidity: (accountId: string, amountUsdc: string) => Promise<void>;
   recallLiquidity: (accountId: string, amountUsdc: string) => Promise<void>;
+  yieldAprPct: string | null;
 
-  // Notifications & Audit Log
+  // Notifications, Live Toasts & Audit Log
   notifications: T.AppNotification[];
+  unreadCount: number;
   markNotificationRead: (id: string) => void;
+  markAllNotificationsRead: () => void;
+  toasts: SseNotification[];
+  dismissToast: (id: string) => void;
   auditEvents: T.AuditEvent[];
+
+  // Live SSE, API Errors & Runtime Telemetry
+  sseStatus: SseStatus;
+  llmMode: "live" | "simulated";
+  llmModeLoading: boolean;
+  toggleLlmMode: () => Promise<{ success: boolean; error?: string }>;
+  apiError: string | null;
+  clearApiError: () => void;
+  isLoadingData: boolean;
 
   // Onboarding Wizard Session
   wizardStep: number;
@@ -93,76 +109,641 @@ interface TreasuryContextType {
   fundAccount: (accountId: string, amountUsdc: string, method?: string) => Promise<void>;
 }
 
+export type TreasuryContextValue = TreasuryContextType;
+
 const TreasuryContext = createContext<TreasuryContextType | null>(null);
 
+const EMPTY_COMPANY: T.Company = {
+  companyId: "",
+  name: "",
+  legalName: "",
+  taxId: "",
+  jurisdiction: "",
+  reportingCurrency: "USDC",
+  activationStatus: "PENDING_ACTIVATION",
+  network: "Arc Testnet",
+};
+
+const EMPTY_USER: T.Member = {
+  userId: "",
+  name: "",
+  email: "",
+  role: "VIEWER",
+  status: "ACTIVE",
+  emailVerified: false,
+  mfaEnabled: false,
+};
+
+function mapRoleToMemberRole(role?: string): T.Member["role"] {
+  const upper = (role || "").toUpperCase();
+  switch (upper) {
+    case "OWNER":
+    case "CFO":
+    case "ADMIN":
+    case "TREASURY_OFFICER":
+    case "AP_SPECIALIST":
+    case "APPROVER":
+    case "OPERATOR":
+    case "AUDITOR":
+    case "VIEWER":
+      return upper;
+    default:
+      return "VIEWER";
+  }
+}
+
+function parseLlmModeResponse(res: any): "live" | "simulated" | null {
+  if (!res || typeof res !== "object") return null;
+  const payload = res?.config ?? res?.data?.config ?? res?.data ?? res;
+
+  const rawMode = payload?.mode ?? res?.mode ?? payload?.llmMode ?? res?.llmMode;
+  if (typeof rawMode === "string") {
+    const upper = rawMode.trim().toUpperCase();
+    if (upper === "LIVE") return "live";
+    if (upper === "SIMULATED" || upper === "SIMULATION") return "simulated";
+  }
+
+  const liveBool = payload?.live ?? payload?.liveMode ?? res?.live ?? res?.liveMode;
+  if (typeof liveBool === "boolean") {
+    return liveBool ? "live" : "simulated";
+  }
+
+  const simBool = payload?.simulated ?? res?.simulated;
+  if (typeof simBool === "boolean") {
+    return simBool ? "simulated" : "live";
+  }
+
+  return null;
+}
+
+function toUsdcStr(val: unknown): string {
+  if (val === undefined || val === null || val === "") return "0.000000";
+  if (typeof val === "number") {
+    return Number.isFinite(val) ? val.toFixed(6) : "0.000000";
+  }
+  const s = String(val).trim();
+  if (isUsdc(s)) return s;
+  const n = Number(s);
+  return Number.isFinite(n) ? n.toFixed(6) : "0.000000";
+}
+
+function formatYieldRate(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  if (s.includes("%")) return s;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return s;
+  const pct = n > 0 && n < 1 ? n * 100 : n;
+  return `${pct.toFixed(2)}%`;
+}
+
+function normalizeAccountDistribution(raw: any): T.AccountDistribution {
+  const liquidUsdc = toUsdcStr(raw.liquidUsdc ?? raw.liquid_usdc);
+  const investedUsyc = toUsdcStr(raw.investedUsyc ?? raw.invested_usyc ?? raw.investedUsdc);
+  const totalEffectiveUsdc =
+    raw.totalEffectiveUsdc !== undefined || raw.total_effective_usdc !== undefined
+      ? toUsdcStr(raw.totalEffectiveUsdc ?? raw.total_effective_usdc)
+      : fromMicro(toMicro(liquidUsdc) + toMicro(investedUsyc));
+
+  return {
+    accountId: String(raw.accountId ?? raw.account_id ?? ""),
+    name: String(raw.name ?? raw.accountName ?? raw.accountId ?? raw.account_id ?? "Account"),
+    role: (raw.role ?? "OPERATING") as T.AccountRole,
+    chain: String(raw.chain ?? "Arc Testnet"),
+    address: (raw.address ?? raw.walletAddress ?? raw.wallet_address ?? "0x0000000000000000000000000000000000000000") as T.Hex,
+    liquidUsdc,
+    investedUsyc,
+    totalEffectiveUsdc,
+    committedLiabilities30dUsdc: toUsdcStr(
+      raw.committedLiabilities30dUsdc ?? raw.committed_liabilities_30d_usdc
+    ),
+    protectedReserveUsdc: toUsdcStr(
+      raw.protectedReserveUsdc ?? raw.protected_reserve_usdc
+    ),
+    freeCapitalUsdc: toUsdcStr(raw.freeCapitalUsdc ?? raw.free_capital_usdc),
+    safeToInvestUsdc: toUsdcStr(raw.safeToInvestUsdc ?? raw.safe_to_invest_usdc),
+    excludeFromWaterfall: Boolean(
+      raw.excludeFromWaterfall ?? raw.exclude_from_waterfall ?? false
+    ),
+    isActive: raw.isActive !== undefined ? Boolean(raw.isActive) : raw.is_active !== undefined ? Boolean(raw.is_active) : true,
+    authorizedCategories: Array.isArray(raw.authorizedCategories)
+      ? raw.authorizedCategories
+      : Array.isArray(raw.authorized_categories)
+      ? raw.authorized_categories
+      : [],
+  };
+}
+
+function normalizeLiability(raw: any): T.Liability {
+  const dueDateRaw = raw.dueDate ?? raw.due_date ?? "";
+  const parsedDue = dueDateRaw ? new Date(dueDateRaw) : null;
+  const dueDateIso =
+    parsedDue && !Number.isNaN(parsedDue.getTime())
+      ? parsedDue.toISOString()
+      : new Date().toISOString();
+  const status = (raw.status ?? "SCHEDULED") as T.LiabilityStatus;
+  const isOverdue =
+    typeof raw.isOverdue === "boolean"
+      ? raw.isOverdue
+      : (status === "SCHEDULED" || status === "AWAITING_APPROVAL") &&
+        parsedDue !== null &&
+        !Number.isNaN(parsedDue.getTime()) &&
+        parsedDue.getTime() < Date.now();
+  const rail = (raw.rail ?? raw.preferredPaymentRail ?? raw.preferred_payment_rail) as
+    | T.PaymentRail
+    | undefined;
+
+  return {
+    liabilityId: String(raw.liabilityId ?? raw.liability_id ?? raw.id ?? ""),
+    accountId: String(raw.accountId ?? raw.account_id ?? ""),
+    vendorId: String(raw.vendorId ?? raw.vendor_id ?? ""),
+    title: String(raw.title ?? "Untitled Liability"),
+    category: (raw.category ?? "GENERAL_OPERATIONS") as T.LiabilityCategory,
+    amountUsdc: toUsdcStr(raw.amountUsdc ?? raw.amount_usdc),
+    dueDate: dueDateIso,
+    status,
+    payoutAddress: String(raw.payoutAddress ?? raw.payout_address ?? ""),
+    isOverdue,
+    ...(rail ? { rail } : {}),
+  };
+}
+
+const VALID_NOTIFICATION_TONES = new Set<T.AppNotification["tone"]>([
+  "neutral",
+  "auto",
+  "gate",
+  "danger",
+  "info",
+  "liquid",
+  "invested",
+]);
+
+function normalizeAppNotification(raw: any, index: number): T.AppNotification {
+  const rawTone = typeof raw?.tone === "string" ? raw.tone.trim().toLowerCase() : "";
+  const severity = typeof raw?.severity === "string" ? raw.severity.trim().toUpperCase() : "";
+  let tone: T.AppNotification["tone"] = "info";
+  if (VALID_NOTIFICATION_TONES.has(rawTone as T.AppNotification["tone"])) {
+    tone = rawTone as T.AppNotification["tone"];
+  } else if (severity === "CRITICAL") {
+    tone = "danger";
+  } else if (severity === "HIGH") {
+    tone = "gate";
+  }
+
+  const parsedDate = raw?.createdAt ? new Date(raw.createdAt) : null;
+  const createdAt =
+    parsedDate && !Number.isNaN(parsedDate.getTime())
+      ? parsedDate.toISOString()
+      : new Date().toISOString();
+
+  return {
+    id: String(raw?.id ?? raw?.notificationId ?? `notif-${index}`),
+    kind: String(raw?.kind ?? raw?.type ?? raw?.category ?? "GENERAL"),
+    tone,
+    title: String(raw?.title ?? "Notification"),
+    body: String(raw?.body ?? raw?.message ?? raw?.detail ?? ""),
+    createdAt,
+    read: Boolean(raw?.read),
+    ...(typeof raw?.href === "string" && raw.href ? { href: raw.href } : {}),
+  };
+}
+
+function mergeAppNotifications(
+  existing: T.AppNotification[],
+  incoming: T.AppNotification[]
+): T.AppNotification[] {
+  const byId = new Map<string, T.AppNotification>();
+  for (const item of existing) {
+    if (!item?.id) continue;
+    byId.set(item.id, item);
+  }
+  for (const item of incoming) {
+    if (!item?.id) continue;
+    const prev = byId.get(item.id);
+    if (prev) {
+      byId.set(item.id, {
+        ...prev,
+        ...item,
+        read: prev.read || item.read,
+      });
+    } else {
+      byId.set(item.id, item);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const ta = new Date(a.createdAt).getTime();
+    const tb = new Date(b.createdAt).getTime();
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
+}
+
 export function TreasuryProvider({ children }: { children: ReactNode }) {
-  const [theme, setTheme] = useState<"light" | "dark">("light");
+  const { theme, setTheme, toggleTheme } = useTheme();
+  const auth = useAuth();
+  const isDemo = false;
+
   const [activeView, setActiveView] = useState<string>("overview");
 
-  const [company, setCompany] = useState<T.Company>(COMPANY);
-  const [currentUser, setCurrentUser] = useState<T.Member>(ME);
+  const [company, setCompany] = useState<T.Company>(EMPTY_COMPANY);
+  const [currentUser, setCurrentUser] = useState<T.Member>(EMPTY_USER);
 
-  const [accounts, setAccounts] = useState<T.AccountDistribution[]>(INITIAL_ACCOUNTS);
-  const [liabilities, setLiabilities] = useState<T.Liability[]>(INITIAL_LIABILITIES);
-  const [pendingSprs, setPendingSprs] = useState<T.PermissionRequest[]>(INITIAL_PENDING_SPRS);
-  const [decidedSprs, setDecidedSprs] = useState<T.PermissionRequest[]>(INITIAL_DECIDED_SPRS);
-  const [journal, setJournal] = useState<T.JournalVoucher[]>(INITIAL_JOURNAL);
+  const [accounts, setAccounts] = useState<T.AccountDistribution[]>([]);
+  const [liabilities, setLiabilities] = useState<T.Liability[]>([]);
+  const [pendingSprs, setPendingSprs] = useState<T.PermissionRequest[]>([]);
+  const [decidedSprs, setDecidedSprs] = useState<T.PermissionRequest[]>([]);
+  const [journal, setJournal] = useState<T.JournalVoucher[]>([]);
   const [isChainTampered, setIsChainTampered] = useState(false);
 
   const [circuitBreakerTripped, setCircuitBreakerTripped] = useState(false);
   const [circuitBreakerReason, setCircuitBreakerReason] = useState<string>();
 
-  const [notifications, setNotifications] = useState<T.AppNotification[]>(INITIAL_NOTIFICATIONS);
-  const [auditEvents, setAuditEvents] = useState<T.AuditEvent[]>(INITIAL_AUDIT);
+  const [notifications, setNotifications] = useState<T.AppNotification[]>([]);
+  const [toasts, setToasts] = useState<SseNotification[]>([]);
+  const [auditEvents, setAuditEvents] = useState<T.AuditEvent[]>([]);
 
   const [wizardStep, setWizardStep] = useState(1);
-  const [wizardCompleted, setWizardCompleted] = useState<number[]>([1, 2]);
+  const [wizardCompleted, setWizardCompleted] = useState<number[]>([]);
 
   const [shortfalls, setShortfalls] = useState<any[]>([]);
   const [isLiveBackend, setIsLiveBackend] = useState<boolean>(false);
+  const [llmMode, setLlmMode] = useState<"live" | "simulated">("live");
+  const [llmModeLoading, setLlmModeLoading] = useState<boolean>(false);
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
+  const [yieldAprPct, setYieldAprPct] = useState<string | null>(null);
+  const lastNotifCompanyRef = useRef<string | null>(null);
 
-  const refreshData = useCallback(async () => {
-    try {
-      const [distRes, sfRes] = await Promise.all([
-        treasuryApi.getDistribution(),
-        treasuryApi.getShortfalls(),
-      ]);
+  const clearApiError = useCallback(() => setApiError(null), []);
 
-      if (distRes.success && distRes.data) {
-        setIsLiveBackend(true);
-        if (Array.isArray(distRes.data.accounts) && distRes.data.accounts.length > 0) {
-          setAccounts(distRes.data.accounts);
+  const pushErrorToast = useCallback((title: string, message: string) => {
+    const id = `err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const now = new Date().toISOString();
+    const toast = {
+      id,
+      type: "api:error",
+      title,
+      detail: message,
+      body: message,
+      timestamp: now,
+      tone: "danger" as const,
+    } as SseNotification & { body: string };
+
+    setNotifications((prev) => [
+      {
+        id,
+        kind: "API_ERROR",
+        tone: "danger",
+        title,
+        body: message,
+        createdAt: now,
+        read: false,
+      },
+      ...prev,
+    ]);
+    setToasts((prev) => [toast, ...prev].slice(0, 5));
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 7000);
+  }, []);
+
+  // Ensure clean empty state whenever unauthenticated
+  useEffect(() => {
+    if (!auth.isAuthenticated) {
+      setAccounts([]);
+      setLiabilities([]);
+      setPendingSprs([]);
+      setDecidedSprs([]);
+      setJournal([]);
+      setNotifications([]);
+      setAuditEvents([]);
+      setShortfalls([]);
+      setWizardCompleted([]);
+      setYieldAprPct(null);
+      setIsLiveBackend(false);
+      setIsChainTampered(false);
+      if (!auth.tenant) {
+        setCompany(EMPTY_COMPANY);
+      }
+      if (!auth.user) {
+        setCurrentUser(EMPTY_USER);
+      }
+    }
+  }, [auth.isAuthenticated, auth.tenant, auth.user]);
+
+  // Sync auth user & tenant into TreasuryContext state
+  useEffect(() => {
+    if (auth.user) {
+      setCurrentUser((prev) => ({
+        ...prev,
+        userId: auth.user!.id,
+        name: auth.user!.fullName || auth.user!.name || auth.user!.email,
+        email: auth.user!.email,
+        role: mapRoleToMemberRole(auth.role || auth.user!.role),
+        approverWallet:
+          (auth.user!.walletAddress as T.Hex | undefined) || prev.approverWallet,
+      }));
+    } else if (!isDemo) {
+      setCurrentUser(EMPTY_USER);
+    }
+  }, [auth.user, auth.role, isDemo]);
+
+  useEffect(() => {
+    if (auth.tenant) {
+      treasuryApi.setCompanyId(auth.tenant.companyId);
+      setCompany((prev) => ({
+        ...prev,
+        companyId: auth.tenant!.companyId,
+        name: auth.tenant!.name || prev.name,
+        network: auth.tenant!.network || prev.network || "Arc Testnet",
+      }));
+    } else if (!isDemo) {
+      setCompany(EMPTY_COMPANY);
+    }
+  }, [auth.tenant, isDemo]);
+
+  // Fetch LLM inference mode config on mount/auth (when !demoMode)
+  useEffect(() => {
+    if (isDemo) return;
+    if (!auth.isAuthenticated && !auth.token) return;
+
+    let cancelled = false;
+    (async () => {
+      const res = await apiRequest("/api/swarm/llm-config", {
+        companyId: auth.tenant?.companyId || undefined,
+      });
+      if (cancelled) return;
+      if (res.success) {
+        const parsed = parseLlmModeResponse(res);
+        if (parsed) {
+          setLlmMode(parsed);
         }
       }
-      if (sfRes.success && Array.isArray(sfRes.data)) {
-        setShortfalls(sfRes.data);
-      }
-    } catch {
-      // Keep running smoothly on local fixtures
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemo, auth.isAuthenticated, auth.token, auth.tenant?.companyId]);
+
+  const toggleLlmMode = useCallback(async (): Promise<{
+    success: boolean;
+    error?: string;
+  }> => {
+    const nextLive = llmMode !== "live";
+    if (isDemo) {
+      setLlmMode(nextLive ? "live" : "simulated");
+      return { success: true };
     }
-  }, []);
+
+    setLlmModeLoading(true);
+    try {
+      const res = await apiRequest("/api/swarm/llm-config", {
+        method: "PUT",
+        companyId: auth.tenant?.companyId || company.companyId || undefined,
+        body: JSON.stringify({
+          mode: nextLive ? "live" : "simulated",
+          live: nextLive,
+          simulated: !nextLive,
+        }),
+      });
+
+      if (res.success) {
+        const parsed = parseLlmModeResponse(res);
+        setLlmMode(parsed ?? (nextLive ? "live" : "simulated"));
+        setApiError(null);
+        return { success: true };
+      }
+
+      const errMsg = res.error || "Failed to update LLM inference mode.";
+      setApiError(errMsg);
+      pushErrorToast("LLM Mode Toggle Failed", errMsg);
+      return { success: false, error: errMsg };
+    } catch (err: any) {
+      const errMsg = err?.message || "Network error updating LLM inference mode.";
+      setApiError(errMsg);
+      pushErrorToast("LLM Mode Toggle Failed", errMsg);
+      return { success: false, error: errMsg };
+    } finally {
+      setLlmModeLoading(false);
+    }
+  }, [llmMode, isDemo, auth.tenant?.companyId, company.companyId, pushErrorToast]);
+
+  const refreshData = useCallback(async () => {
+    if (isDemo) return;
+    if (!auth.isAuthenticated && !auth.token) return;
+
+    const targetCompanyId = auth.tenant?.companyId || company.companyId || undefined;
+    const switchedCompany =
+      Boolean(lastNotifCompanyRef.current) &&
+      Boolean(targetCompanyId) &&
+      lastNotifCompanyRef.current !== targetCompanyId;
+    if (targetCompanyId) {
+      lastNotifCompanyRef.current = targetCompanyId;
+    }
+
+    const liabQuery = targetCompanyId
+      ? `?companyId=${encodeURIComponent(targetCompanyId)}`
+      : "";
+    setIsLoadingData(true);
+    try {
+      const [distRes, sfRes, yieldRes, liabRes, notifRes] = await Promise.all([
+        treasuryApi.getDistribution(targetCompanyId),
+        treasuryApi.getShortfalls(targetCompanyId),
+        treasuryApi.getYieldPerformance(targetCompanyId),
+        apiRequest(`/api/liabilities${liabQuery}`, {
+          method: "GET",
+          companyId: targetCompanyId,
+        }),
+        apiRequest("/api/notifications", {
+          method: "GET",
+          companyId: targetCompanyId,
+        }),
+      ]);
+
+      const distData = distRes.data as any;
+      const dist = distRes.distribution ?? distData?.distribution ?? distData;
+      if (distRes.success) {
+        setIsLiveBackend(true);
+        setApiError(null);
+
+        const rawAccounts =
+          dist?.accountsDistribution ??
+          dist?.distributions ??
+          dist?.accounts ??
+          distData?.accountsDistribution ??
+          distData?.distributions ??
+          distData?.accounts ??
+          (distRes as any).accountsDistribution ??
+          (distRes as any).distributions ??
+          distRes.accounts;
+        if (Array.isArray(rawAccounts)) {
+          setAccounts(rawAccounts.map(normalizeAccountDistribution));
+        }
+
+        const livePendingSprs =
+          dist?.pendingSprs ?? distRes.pendingSprs ?? distData?.pendingSprs;
+        if (Array.isArray(livePendingSprs)) {
+          setPendingSprs(livePendingSprs);
+        }
+
+        const detectedLlm = parseLlmModeResponse(distRes) ?? parseLlmModeResponse(dist);
+        if (detectedLlm) {
+          setLlmMode(detectedLlm);
+        }
+      } else {
+        setIsLiveBackend(false);
+        const errMsg = distRes.error || "Failed to load treasury distribution from backend.";
+        setApiError(errMsg);
+        pushErrorToast("Treasury Sync Error", errMsg);
+      }
+
+      const liabData = liabRes.data as any;
+      const rawLiabilities = liabRes.success
+        ? Array.isArray(liabData)
+          ? liabData
+          : Array.isArray(liabData?.liabilities)
+          ? liabData.liabilities
+          : Array.isArray((liabRes as any).liabilities)
+          ? (liabRes as any).liabilities
+          : null
+        : null;
+      if (Array.isArray(rawLiabilities)) {
+        setLiabilities(rawLiabilities.map(normalizeLiability));
+      } else if (distRes.success) {
+        const fallbackLiabilities =
+          dist?.liabilities ?? distRes.liabilities ?? distData?.liabilities;
+        if (Array.isArray(fallbackLiabilities)) {
+          setLiabilities(fallbackLiabilities.map(normalizeLiability));
+        }
+      }
+
+      const sfData = sfRes.data as any;
+      const sfList =
+        sfRes.shortfalls ??
+        sfData?.shortfalls ??
+        (Array.isArray(sfData) ? sfData : null);
+      if (sfRes.success && Array.isArray(sfList)) {
+        setShortfalls(sfList);
+      } else if (!sfRes.success && distRes.success) {
+        const errMsg = sfRes.error || "Failed to load shortfall assessment.";
+        setApiError(errMsg);
+        pushErrorToast("Shortfall Sync Error", errMsg);
+      }
+
+      if (yieldRes.success) {
+        const yData = (yieldRes.data ?? yieldRes) as any;
+        const rawApr =
+          yData?.annualYieldRate ??
+          yData?.currentAprPct ??
+          yData?.performance?.annualYieldRate ??
+          yData?.performance?.currentAprPct ??
+          yData?.apy ??
+          yData?.netApy ??
+          (yieldRes as any)?.annualYieldRate ??
+          null;
+        const formattedApr = formatYieldRate(rawApr);
+        if (formattedApr) {
+          setYieldAprPct(formattedApr);
+        }
+      }
+
+      if (notifRes.success) {
+        const rawNotifs = Array.isArray(notifRes.notifications)
+          ? notifRes.notifications
+          : Array.isArray(notifRes.data?.notifications)
+          ? notifRes.data.notifications
+          : Array.isArray(notifRes.data)
+          ? notifRes.data
+          : [];
+        const normalizedNotifs = rawNotifs.map(normalizeAppNotification);
+        setNotifications((prev) =>
+          mergeAppNotifications(switchedCompany ? [] : prev, normalizedNotifs)
+        );
+      } else if (switchedCompany) {
+        setNotifications([]);
+      }
+    } catch (err: any) {
+      setIsLiveBackend(false);
+      const errMsg = err?.message || "Unable to connect to BizArc backend.";
+      setApiError(errMsg);
+      pushErrorToast("Backend Connection Error", errMsg);
+    } finally {
+      setIsLoadingData(false);
+    }
+  }, [isDemo, auth.isAuthenticated, auth.token, auth.tenant?.companyId, company.companyId, pushErrorToast]);
+
+  useEffect(() => {
+    if (!isDemo && !auth.isAuthenticated && !auth.token) {
+      lastNotifCompanyRef.current = null;
+      setNotifications([]);
+    }
+  }, [isDemo, auth.isAuthenticated, auth.token]);
 
   useEffect(() => {
     refreshData();
-    const unsubscribe = treasuryApi.subscribeToEvents((event) => {
+  }, [refreshData]);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const handleSseNotification = useCallback((n: SseNotification) => {
+    setNotifications((prev) => {
+      if (prev.some((item) => item.id === n.id)) {
+        return prev;
+      }
+      return [
+        {
+          id: n.id,
+          kind: n.type.toUpperCase(),
+          tone: n.tone,
+          title: n.title,
+          body: n.detail,
+          createdAt: n.timestamp,
+          read: false,
+        },
+        ...prev,
+      ];
+    });
+    setToasts((prev) => [n, ...prev].slice(0, 5));
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== n.id));
+    }, 6000);
+  }, []);
+
+  const handleSseEvent = useCallback(
+    (event: { type: string; data: any }) => {
       if (
         event.type === "balance:mutated" ||
         event.type === "yield:swept" ||
-        event.type === "yield:recalled"
+        event.type === "yield:recalled" ||
+        event.type === "deposit:confirmed" ||
+        event.type === "liability:mutated" ||
+        event.type === "sprs:created" ||
+        event.type === "sprs:approved" ||
+        event.type === "sprs:rejected"
       ) {
         refreshData();
       } else if (event.type === "circuit_breaker:tripped") {
         setCircuitBreakerTripped(true);
-        setCircuitBreakerReason(event.data?.reason || "Autonomous operations halted by system policy.");
+        setCircuitBreakerReason(
+          event.data?.reason || "Autonomous operations halted by system policy."
+        );
       } else if (event.type === "circuit_breaker:disarmed") {
         setCircuitBreakerTripped(false);
         setCircuitBreakerReason(undefined);
       }
-    });
-    return () => {
-      unsubscribe();
-    };
-  }, [refreshData]);
+    },
+    [refreshData]
+  );
+
+  const { status: sseStatus } = useSseBridge({
+    token: auth.token,
+    companyId: auth.tenant?.companyId || company.companyId,
+    onNotification: handleSseNotification,
+    onEvent: handleSseEvent,
+  });
 
   const runShortfallRebalance = async () => {
     const res = await treasuryApi.runShortfallRebalance();
@@ -188,35 +769,21 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
     await refreshData();
   };
 
-  // Sync theme to root html element
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
-
-  const toggleTheme = () => setTheme(prev => (prev === "dark" ? "light" : "dark"));
-
   // Computed totals
-  const totalLiquid = sumUsdc(accounts.map(a => a.liquidUsdc));
-  const totalInvested = sumUsdc(accounts.map(a => a.investedUsyc));
-  const totalEffective = sumUsdc(accounts.map(a => a.totalEffectiveUsdc));
-  const safeToInvestTotal = sumUsdc(accounts.map(a => a.safeToInvestUsdc));
+  const totalLiquid = sumUsdc(accounts.map((a) => a.liquidUsdc));
+  const totalInvested = sumUsdc(accounts.map((a) => a.investedUsyc));
+  const totalEffective = sumUsdc(accounts.map((a) => a.totalEffectiveUsdc));
+  const safeToInvestTotal = sumUsdc(accounts.map((a) => a.safeToInvestUsdc));
+
+  const unreadCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
 
   const appendJournalVoucher = (
-    voucherData: Omit<T.JournalVoucher, "sequenceId" | "previousHash" | "currentHash">
+    _voucherData: Omit<T.JournalVoucher, "sequenceId" | "previousHash" | "currentHash">
   ) => {
-    setJournal(prev => {
-      const last = prev[prev.length - 1];
-      const seq = last ? last.sequenceId + 1 : 1;
-      const prevHash = last ? last.currentHash : ("0x" + "0".repeat(64));
-      const curHash = hex(`journal-${seq}-${prevHash}-${voucherData.documentRef}`);
-      const newVoucher: T.JournalVoucher = {
-        ...voucherData,
-        sequenceId: seq,
-        previousHash: prevHash,
-        currentHash: curHash,
-      };
-      return [...prev, newVoucher];
-    });
+    void refreshData();
   };
 
   const addLiability = (liabilityData: Omit<T.Liability, "liabilityId">) => {
@@ -225,13 +792,14 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
       ...liabilityData,
       liabilityId: id,
     };
-    setLiabilities(prev => [newLiab, ...prev]);
+    setLiabilities((prev) => [newLiab, ...prev]);
 
-    // Recalculate committed liabilities on target account
-    setAccounts(prev =>
-      prev.map(a => {
+    setAccounts((prev) =>
+      prev.map((a) => {
         if (a.accountId === liabilityData.accountId) {
-          const newCommitted = fromMicro(toMicro(a.committedLiabilities30dUsdc) + toMicro(liabilityData.amountUsdc));
+          const newCommitted = fromMicro(
+            toMicro(a.committedLiabilities30dUsdc) + toMicro(liabilityData.amountUsdc)
+          );
           return {
             ...a,
             committedLiabilities30dUsdc: newCommitted,
@@ -241,14 +809,15 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
       })
     );
 
-    // Add notification
-    setNotifications(prev => [
+    setNotifications((prev) => [
       {
         id: `notif-${Date.now()}`,
         kind: "BILL_ADDED",
         tone: "info",
         title: `New Bill Added: ${liabilityData.title}`,
-        body: `${liabilityData.amountUsdc} USDC due on ${new Date(liabilityData.dueDate).toLocaleDateString()}`,
+        body: `${liabilityData.amountUsdc} USDC due on ${new Date(
+          liabilityData.dueDate
+        ).toLocaleDateString()}`,
         createdAt: new Date().toISOString(),
         read: false,
       },
@@ -257,33 +826,48 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
   };
 
   const switchCompany = async (companyId: string) => {
+    if (auth.isAuthenticated) {
+      await auth.switchTenant(companyId);
+    }
     treasuryApi.setCompanyId(companyId);
-    const m = MEMBERSHIPS.find(mem => mem.companyId === companyId);
-    if (m) {
-      setCompany(prev => ({
+    const authTenant = auth.tenants.find(
+      (t) => t.companyId === companyId || t.id === companyId
+    );
+    if (authTenant) {
+      setCompany((prev) => ({
         ...prev,
-        companyId: m.companyId,
-        name: m.companyName,
-        network: m.network,
+        companyId: authTenant.companyId,
+        name: authTenant.name,
+        network: authTenant.network || prev.network,
       }));
     }
     await refreshData();
   };
 
   const disputeLiability = async (id: string, reason = "Disputed by corporate officer") => {
-    try {
-      await treasuryApi.disputeLiability(id, reason);
-    } catch (e) {
-      console.warn("Backend dispute failed, updating local state:", e);
+    if (!isDemo) {
+      const res = await treasuryApi.disputeLiability(id, reason);
+      if (!res.success) {
+        const errMsg = res.error || "Failed to dispute liability.";
+        setApiError(errMsg);
+        pushErrorToast("Dispute Failed", errMsg);
+        throw new Error(errMsg);
+      }
+      setApiError(null);
+      await refreshData();
+      return;
     }
+
     updateLiabilityStatus(id, "FROZEN");
-    const l = liabilities.find(item => item.liabilityId === id);
+    const l = liabilities.find((item) => item.liabilityId === id);
+    const fallbackAcctId = accounts[0]?.accountId || "";
+    const resolvedAcctId = l?.accountId || fallbackAcctId;
     appendJournalVoucher({
       timestamp: new Date().toISOString(),
-      accountId: l?.accountId || "acc_primary",
+      accountId: resolvedAcctId,
       actionType: "INVOICE_DISPUTED",
       debitAccount: l?.vendorId || "vendor_disputed",
-      creditAccount: `${l?.accountId || "acc_primary"}:disputed`,
+      creditAccount: `${resolvedAcctId || "treasury"}:disputed`,
       amountUsdc: l?.amountUsdc || "0.000000",
       documentRef: `DISPUTE-${id.slice(-6)}`,
       memo: reason,
@@ -291,18 +875,22 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
   };
 
   const updateLiabilityStatus = (id: string, status: T.LiabilityStatus) => {
-    setLiabilities(prev => prev.map(l => (l.liabilityId === id ? { ...l, status } : l)));
+    setLiabilities((prev) =>
+      prev.map((l) => (l.liabilityId === id ? { ...l, status } : l))
+    );
   };
 
   const payLiability = async (id: string) => {
-    const l = liabilities.find(x => x.liabilityId === id);
+    const l = liabilities.find((x) => x.liabilityId === id);
     if (!l) return;
 
     if (circuitBreakerTripped) {
-      throw new Error("Emergency stop is active. Autonomous and scheduled disbursals are halted.");
+      throw new Error(
+        "Emergency stop is active. Autonomous and scheduled disbursals are halted."
+      );
     }
 
-    const acct = accounts.find(a => a.accountId === l.accountId);
+    const acct = accounts.find((a) => a.accountId === l.accountId);
     if (!acct) return;
 
     const liabMicro = toMicro(l.amountUsdc);
@@ -314,70 +902,16 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
       );
     }
 
-    // Deduct cash from account
-    const newLiquid = fromMicro(liquidMicro - liabMicro);
-    const newTotal = fromMicro(toMicro(newLiquid) + toMicro(acct.investedUsyc));
-    const newFree = toMicro(newLiquid) > toMicro(acct.protectedReserveUsdc)
-      ? fromMicro(toMicro(newLiquid) - toMicro(acct.protectedReserveUsdc))
-      : "0.000000";
-
-    setAccounts(prev =>
-      prev.map(a =>
-        a.accountId === acct.accountId
-          ? {
-            ...a,
-            liquidUsdc: newLiquid,
-            totalEffectiveUsdc: newTotal,
-            freeCapitalUsdc: newFree,
-            committedLiabilities30dUsdc:
-              toMicro(a.committedLiabilities30dUsdc) >= liabMicro
-                ? fromMicro(toMicro(a.committedLiabilities30dUsdc) - liabMicro)
-                : "0.000000",
-          }
-          : a
-      )
-    );
-
-    // Update liability to SETTLED
-    setLiabilities(prev => prev.map(item => (item.liabilityId === id ? { ...item, status: "SETTLED" } : item)));
-
-    try {
-      await treasuryApi.payLiability(id);
-    } catch (err: any) {
-      console.warn("API payLiability notice:", err.message);
+    const res = await treasuryApi.payLiability(id);
+    if (!res.success) {
+      const errMsg = res.error || "Failed to settle liability on backend.";
+      setApiError(errMsg);
+      pushErrorToast("Settlement Error", errMsg);
+      throw new Error(errMsg);
     }
-
-    // Record in journal
-    const tx = hex(`tx-disburse-${id}`);
-    appendJournalVoucher({
-      timestamp: new Date().toISOString(),
-      accountId: acct.accountId,
-      actionType: "DISBURSEMENT",
-      debitAccount: `${acct.accountId}:liquid`,
-      creditAccount: l.vendorId,
-      amountUsdc: l.amountUsdc,
-      documentRef: `SETTLE-${l.title.slice(0, 10)}`,
-      txHash: tx,
-    });
-
-    // Audit log
-    setAuditEvents(prev => [
-      {
-        logId: String(Date.now()).slice(-4),
-        accountId: acct.accountId,
-        actionType: "DISBURSEMENT",
-        amountUsdc: l.amountUsdc,
-        isAutonomous: false,
-        txHash: tx,
-        reason: `Settled bill "${l.title}" via ${l.rail || "Disbursal Vault"}.`,
-        createdAt: new Date().toISOString(),
-        actorAgent: "DisbursalRouterAgent",
-      },
-      ...prev,
-    ]);
+    setApiError(null);
+    await refreshData();
   };
-
-
 
   const decideSpr = async (
     requestId: string,
@@ -385,123 +919,40 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
     memo?: string,
     adminSignature?: string
   ) => {
-    const spr = pendingSprs.find(s => s.requestId === requestId);
+    const spr = pendingSprs.find((s) => s.requestId === requestId);
     if (!spr) return;
 
-    if (decision === "APPROVE") {
-      // Execute account balance mutations if affected
-      if (spr.affectedAccounts.length > 0) {
-        setAccounts(prev =>
-          prev.map(a => {
-            const imp = spr.affectedAccounts.find(x => x.accountId === a.accountId);
-            if (imp) {
-              const postLiquid = imp.postTxLiquidBalance;
-              const postInvested = imp.postTxInvestedUsyc;
-              const postTotal = fromMicro(toMicro(postLiquid) + toMicro(postInvested));
-              return {
-                ...a,
-                liquidUsdc: postLiquid,
-                investedUsyc: postInvested,
-                totalEffectiveUsdc: postTotal,
-              };
-            }
-            return a;
-          })
-        );
-      }
-
-      // Add to decided SPRS
-      const updatedSpr: T.PermissionRequest = {
-        ...spr,
-        status: "APPROVED",
-        decidedAt: new Date().toISOString(),
-        adminInstructions: adminSignature ? `Signed by Amara Okafor (${adminSignature.slice(0, 14)}…)` : undefined,
-      };
-
-      setPendingSprs(prev => prev.filter(s => s.requestId !== requestId));
-      setDecidedSprs(prev => [updatedSpr, ...prev]);
-
-      // Journal entry
-      const tx = hex(`tx-spr-approved-${requestId}`);
-      appendJournalVoucher({
-        timestamp: new Date().toISOString(),
-        accountId: spr.affectedAccounts[0]?.accountId || "acc_treasury",
-        actionType: spr.action,
-        debitAccount: "SPRS_CLEARANCE",
-        creditAccount: spr.targetRecipient?.vendorId || "SYSTEM",
-        amountUsdc: spr.amountUsdc,
-        documentRef: spr.associatedRecords.invoiceDocumentId || spr.requestId,
-        txHash: tx,
-      });
-
-      // Audit log
-      setAuditEvents(prev => [
-        {
-          logId: String(Date.now()).slice(-4),
-          accountId: spr.affectedAccounts[0]?.accountId || "acc_treasury",
-          actionType: spr.action,
-          amountUsdc: spr.amountUsdc,
-          isAutonomous: false,
-          txHash: tx,
-          reason: `Human approved SPRS #${requestId}: ${spr.reason}. Signed by Amara Okafor.`,
-          createdAt: new Date().toISOString(),
-          actorAgent: "PolicyComplianceAgent",
-        },
-        ...prev,
-      ]);
-    } else {
-      // Cancel with instructions
-      const updatedSpr: T.PermissionRequest = {
-        ...spr,
-        status: "CANCELLED_WITH_INSTRUCTIONS",
-        decidedAt: new Date().toISOString(),
-        adminInstructions: memo,
-      };
-
-      setPendingSprs(prev => prev.filter(s => s.requestId !== requestId));
-      setDecidedSprs(prev => [updatedSpr, ...prev]);
-
-      // Audit log
-      setAuditEvents(prev => [
-        {
-          logId: String(Date.now()).slice(-4),
-          accountId: spr.affectedAccounts[0]?.accountId || "acc_treasury",
-          actionType: "SPRS_CANCELLED",
-          amountUsdc: spr.amountUsdc,
-          isAutonomous: false,
-          reason: `Cancelled by human with instructions: "${memo}"`,
-          createdAt: new Date().toISOString(),
-          actorAgent: "PolicyComplianceAgent",
-        },
-        ...prev,
-      ]);
+    const res = await treasuryApi.decideSpr(requestId, decision, memo, adminSignature);
+    if (!res.success) {
+      const errMsg = res.error || "Failed to submit SPRS decision.";
+      setApiError(errMsg);
+      pushErrorToast("SPRS Decision Error", errMsg);
+      throw new Error(errMsg);
     }
-
-    try {
-      await treasuryApi.decideSpr(requestId, decision, memo, adminSignature);
-    } catch (apiErr: any) {
-      console.warn("API decideSpr notice:", apiErr.message);
-    }
+    setApiError(null);
+    await refreshData();
   };
 
   const toggleChainTamper = () => {
-    setIsChainTampered(prev => {
-      const next = !prev;
-      if (next) {
-        setJournal(JOURNAL_BROKEN);
-      } else {
-        setJournal(INITIAL_JOURNAL);
-      }
-      return next;
-    });
+    setIsChainTampered(false);
+    void refreshData();
   };
 
   const tripCircuitBreaker = async (reason: string) => {
+    if (!isDemo) {
+      const res = await treasuryApi.tripCircuitBreaker(reason);
+      if (!res.success) {
+        const errMsg = res.error || "Failed to trip emergency circuit breaker.";
+        setApiError(errMsg);
+        pushErrorToast("Circuit Breaker Error", errMsg);
+        return;
+      }
+    }
+
     setCircuitBreakerTripped(true);
     setCircuitBreakerReason(reason);
-    treasuryApi.tripCircuitBreaker(reason).catch(() => { });
 
-    setAuditEvents(prev => [
+    setAuditEvents((prev) => [
       {
         logId: String(Date.now()).slice(-4),
         accountId: "all",
@@ -515,7 +966,7 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
       ...prev,
     ]);
 
-    setNotifications(prev => [
+    setNotifications((prev) => [
       {
         id: `notif-${Date.now()}`,
         kind: "CIRCUIT_BREAKER",
@@ -529,172 +980,197 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
     ]);
   };
 
+  const disarmCircuitBreaker = async (
+    clearanceCode: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const trimmed = (clearanceCode || "").trim();
+    if (!trimmed) {
+      const errMsg = "Administrative clearance code is required to disarm the circuit breaker.";
+      return { success: false, error: errMsg };
+    }
 
+    if (isDemo) {
+      setCircuitBreakerTripped(false);
+      setCircuitBreakerReason(undefined);
+      setAuditEvents((prev) => [
+        {
+          logId: String(Date.now()).slice(-4),
+          accountId: "all",
+          actionType: "CIRCUIT_BREAKER_RESET",
+          amountUsdc: "0.000000",
+          isAutonomous: false,
+          reason: "Emergency stop cleared (demo mode). Swarm resumed.",
+          createdAt: new Date().toISOString(),
+          actorAgent: "PolicyComplianceAgent",
+        },
+        ...prev,
+      ]);
+      return { success: true };
+    }
 
-  const resetCircuitBreaker = async () => {
-    setCircuitBreakerTripped(false);
-    setCircuitBreakerReason(undefined);
-    treasuryApi.disarmCircuitBreaker("CLEAR-DISARM-EMERGENCY").catch(() => { });
+    try {
+      const res = await treasuryApi.disarmCircuitBreaker(trimmed);
+      if (res.success === true) {
+        setCircuitBreakerTripped(false);
+        setCircuitBreakerReason(undefined);
+        setApiError(null);
+        setAuditEvents((prev) => [
+          {
+            logId: String(Date.now()).slice(-4),
+            accountId: "all",
+            actionType: "CIRCUIT_BREAKER_RESET",
+            amountUsdc: "0.000000",
+            isAutonomous: false,
+            reason: "Emergency stop cleared with verified clearance code. Swarm resumed.",
+            createdAt: new Date().toISOString(),
+            actorAgent: "PolicyComplianceAgent",
+          },
+          ...prev,
+        ]);
+        return { success: true };
+      }
 
-    setAuditEvents(prev => [
-      {
-        logId: String(Date.now()).slice(-4),
-        accountId: "all",
-        actionType: "CIRCUIT_BREAKER_RESET",
-        amountUsdc: "0.000000",
-        isAutonomous: false,
-        reason: "Emergency stop cleared. Swarm resumed.",
-        createdAt: new Date().toISOString(),
-        actorAgent: "PolicyComplianceAgent",
-      },
-      ...prev,
-    ]);
+      const errMsg =
+        res.error || "Invalid clearance code. Circuit breaker remains active.";
+      setApiError(errMsg);
+      pushErrorToast("Circuit Breaker Disarm Rejected", errMsg);
+      return { success: false, error: errMsg };
+    } catch (err: any) {
+      const errMsg =
+        err?.message || "Failed to reach backend to disarm circuit breaker.";
+      setApiError(errMsg);
+      pushErrorToast("Circuit Breaker Disarm Failed", errMsg);
+      return { success: false, error: errMsg };
+    }
   };
 
-
+  const resetCircuitBreaker = async (clearanceCode?: string): Promise<void> => {
+    const res = await disarmCircuitBreaker(clearanceCode || "");
+    if (!res.success && res.error) {
+      pushErrorToast("Circuit Breaker Disarm Required", res.error);
+    }
+  };
 
   const sweepExcessLiquidity = async (accountId: string, amountUsdc: string) => {
     if (circuitBreakerTripped) {
       throw new Error("Cannot sweep: Emergency stop is active.");
     }
 
-    const acct = accounts.find(a => a.accountId === accountId);
+    const acct = accounts.find((a) => a.accountId === accountId);
     if (!acct) return;
 
     const sweepMicro = toMicro(amountUsdc);
     const liquidMicro = toMicro(acct.liquidUsdc);
 
     if (liquidMicro < sweepMicro) {
-      throw new Error(`Cannot sweep ${amountUsdc}: exceeds liquid cash ${acct.liquidUsdc} USDC.`);
+      throw new Error(
+        `Cannot sweep ${amountUsdc}: exceeds liquid cash ${acct.liquidUsdc} USDC.`
+      );
     }
 
-    const newLiquid = fromMicro(liquidMicro - sweepMicro);
-    const newInvested = fromMicro(toMicro(acct.investedUsyc) + sweepMicro);
-    const newTotal = fromMicro(toMicro(newLiquid) + toMicro(newInvested));
-    const newSafe = toMicro(acct.safeToInvestUsdc) > sweepMicro
-      ? fromMicro(toMicro(acct.safeToInvestUsdc) - sweepMicro)
-      : "0.000000";
-
-    setAccounts(prev =>
-      prev.map(a =>
-        a.accountId === accountId
-          ? {
-            ...a,
-            liquidUsdc: newLiquid,
-            investedUsyc: newInvested,
-            totalEffectiveUsdc: newTotal,
-            safeToInvestUsdc: newSafe,
-          }
-          : a
-      )
-    );
-
-    try {
-      await treasuryApi.executeSweep(accountId, amountUsdc);
-    } catch (err: any) {
-      console.warn("API executeSweep notice:", err.message);
+    const res = await treasuryApi.executeSweep(accountId, amountUsdc);
+    if (!res.success) {
+      const errMsg = res.error || "Failed to execute liquidity sweep.";
+      setApiError(errMsg);
+      pushErrorToast("Sweep Failed", errMsg);
+      throw new Error(errMsg);
     }
-
-    const tx = hex(`tx-sweep-${Date.now()}`);
-    appendJournalVoucher({
-      timestamp: new Date().toISOString(),
-      accountId,
-      actionType: "SWEEP_TO_YIELD",
-      debitAccount: `${accountId}:liquid`,
-      creditAccount: `${accountId}:invested`,
-      amountUsdc,
-      documentRef: `SWP-${Date.now().toString().slice(-4)}`,
-      txHash: tx,
-    });
-
-    setAuditEvents(prev => [
-      {
-        logId: String(Date.now()).slice(-4),
-        accountId,
-        actionType: "SWEEP_TO_YIELD",
-        amountUsdc,
-        isAutonomous: true,
-        txHash: tx,
-        reason: `TreasurySentinel swept ${amountUsdc} USDC idle surplus into tokenized USYC vault.`,
-        createdAt: new Date().toISOString(),
-        actorAgent: "TreasurySentinelAgent",
-      },
-      ...prev,
-    ]);
+    setApiError(null);
+    await refreshData();
   };
 
-
-
   const recallLiquidity = async (accountId: string, amountUsdc: string) => {
-    const acct = accounts.find(a => a.accountId === accountId);
+    const acct = accounts.find((a) => a.accountId === accountId);
     if (!acct) return;
 
     const recallMicro = toMicro(amountUsdc);
     const investedMicro = toMicro(acct.investedUsyc);
 
     if (investedMicro < recallMicro) {
-      throw new Error(`Cannot recall ${amountUsdc}: exceeds invested USYC ${acct.investedUsyc}.`);
+      throw new Error(
+        `Cannot recall ${amountUsdc}: exceeds invested USYC ${acct.investedUsyc}.`
+      );
     }
 
-    const newInvested = fromMicro(investedMicro - recallMicro);
-    const newLiquid = fromMicro(toMicro(acct.liquidUsdc) + recallMicro);
-    const newTotal = fromMicro(toMicro(newLiquid) + toMicro(newInvested));
+    const res = await treasuryApi.executeRecall(accountId, amountUsdc);
+    if (!res.success) {
+      const errMsg = res.error || "Failed to execute USYC recall.";
+      setApiError(errMsg);
+      pushErrorToast("Recall Failed", errMsg);
+      throw new Error(errMsg);
+    }
+    setApiError(null);
+    await refreshData();
+  };
 
-    setAccounts(prev =>
-      prev.map(a =>
-        a.accountId === accountId
-          ? {
-            ...a,
-            liquidUsdc: newLiquid,
-            investedUsyc: newInvested,
-            totalEffectiveUsdc: newTotal,
+  const markNotificationRead = useCallback(
+    (id: string) => {
+      if (!id) return;
+      if (!isDemo && (auth.isAuthenticated || Boolean(auth.token))) {
+        const targetCompanyId = auth.tenant?.companyId || company.companyId || undefined;
+        setNotifications((prev) =>
+          prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+        );
+        void apiRequest("/api/notifications/read", {
+          method: "POST",
+          companyId: targetCompanyId,
+          body: JSON.stringify({ notificationId: id }),
+        }).then((res) => {
+          if (!res.success) {
+            setNotifications((prev) =>
+              prev.map((n) => (n.id === id ? { ...n, read: false } : n))
+            );
+            pushErrorToast("Notification Sync Error", res.error || "Failed to mark notification as read.");
           }
-          : a
-      )
-    );
+        });
+        return;
+      }
+      setNotifications((prev) =>
+        prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+      );
+    },
+    [isDemo, auth.isAuthenticated, auth.token, auth.tenant?.companyId, company.companyId, pushErrorToast]
+  );
 
-    try {
-      await treasuryApi.executeRecall(accountId, amountUsdc);
-    } catch (err: any) {
-      console.warn("API executeRecall notice:", err.message);
+  const markAllNotificationsRead = useCallback(() => {
+    if (!isDemo && (auth.isAuthenticated || Boolean(auth.token))) {
+      const targetCompanyId = auth.tenant?.companyId || company.companyId || undefined;
+      let previousUnreadIds: Set<string> | null = null;
+      setNotifications((prev) => {
+        previousUnreadIds = new Set(prev.filter((n) => !n.read).map((n) => n.id));
+        return prev.map((n) => ({ ...n, read: true }));
+      });
+      void apiRequest("/api/notifications/read-all", {
+        method: "POST",
+        companyId: targetCompanyId,
+        body: JSON.stringify({}),
+      }).then((res) => {
+        if (!res.success && (res.status === 404 || res.status === 405)) {
+          return apiRequest("/api/notifications/read", {
+            method: "POST",
+            companyId: targetCompanyId,
+            body: JSON.stringify({ all: true }),
+          });
+        }
+        return res;
+      }).then((finalRes) => {
+        if (finalRes && !finalRes.success) {
+          if (previousUnreadIds) {
+            const restoreIds = previousUnreadIds;
+            setNotifications((prev) =>
+              prev.map((n) => (restoreIds.has(n.id) ? { ...n, read: false } : n))
+            );
+          }
+          pushErrorToast("Notification Sync Error", finalRes.error || "Failed to mark notifications as read.");
+        }
+      });
+      return;
     }
-
-    const tx = hex(`tx-recall-${Date.now()}`);
-    appendJournalVoucher({
-      timestamp: new Date().toISOString(),
-      accountId,
-      actionType: "RECALL_FROM_YIELD",
-      debitAccount: `${accountId}:invested`,
-      creditAccount: `${accountId}:liquid`,
-      amountUsdc,
-      documentRef: `RCL-${Date.now().toString().slice(-4)}`,
-      txHash: tx,
-    });
-
-    setAuditEvents(prev => [
-      {
-        logId: String(Date.now()).slice(-4),
-        accountId,
-        actionType: "RECALL_FROM_YIELD",
-        amountUsdc,
-        isAutonomous: true,
-        txHash: tx,
-        reason: `Sentinel recalled ${amountUsdc} USDC from USYC vault to cover impending commitments.`,
-        createdAt: new Date().toISOString(),
-        actorAgent: "TreasurySentinelAgent",
-      },
-      ...prev,
-    ]);
-  };
-
-
-
-  const markNotificationRead = (id: string) => {
-    setNotifications(prev => prev.map(n => (n.id === id ? { ...n, read: true } : n)));
-  };
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+  }, [isDemo, auth.isAuthenticated, auth.token, auth.tenant?.companyId, company.companyId, pushErrorToast]);
 
   const completeWizardStep = (step: number) => {
-    setWizardCompleted(prev => Array.from(new Set([...prev, step])));
+    setWizardCompleted((prev) => Array.from(new Set([...prev, step])));
     if (step < 6) {
       setWizardStep(step + 1);
     }
@@ -704,76 +1180,32 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
     const amtNum = parseFloat(amountUsdc) || 0;
     if (amtNum <= 0) throw new Error("Invalid deposit amount.");
 
-    const acct = accounts.find(a => a.accountId === accountId);
+    const acct = accounts.find((a) => a.accountId === accountId);
     if (!acct) return;
 
-    try {
-      if (method === "WIRE" || method === "ACH") {
-        await treasuryApi.reconcileFiatDeposit({
-          targetAccountId: accountId,
-          amountUsdc: amtNum,
-          wireReference: `FIAT-DEP-${Date.now()}`,
-          sourceBank: "Commercial Settlement Clearing Bank",
-        });
-      } else {
-        await treasuryApi.fundAccount(accountId, {
-          method: "CRYPTO",
-          amountUsdc: amtNum,
-          sourceChain: "Arc",
-          sourceToken: "USDC",
-        });
-      }
-    } catch (err: any) {
-      console.warn("API fundAccount warning:", err.message);
+    const res =
+      method === "WIRE" || method === "ACH"
+        ? await treasuryApi.reconcileFiatDeposit({
+            targetAccountId: accountId,
+            amountUsdc: amtNum,
+            wireReference: `FIAT-DEP-${Date.now()}`,
+            sourceBank: "",
+          })
+        : await treasuryApi.fundAccount(accountId, {
+            method: "CRYPTO",
+            amountUsdc: amtNum,
+            sourceChain: "Arc",
+            sourceToken: "USDC",
+          });
+    if (!res.success) {
+      const errMsg = res.error || "Failed to fund account.";
+      setApiError(errMsg);
+      pushErrorToast("Funding Error", errMsg);
+      throw new Error(errMsg);
     }
-
-    const depMicro = toMicro(amountUsdc);
-    const newLiquid = fromMicro(toMicro(acct.liquidUsdc) + depMicro);
-    const newTotal = fromMicro(toMicro(newLiquid) + toMicro(acct.investedUsyc));
-    const newSafe = fromMicro(toMicro(acct.safeToInvestUsdc) + depMicro);
-
-    setAccounts(prev =>
-      prev.map(a =>
-        a.accountId === accountId
-          ? {
-            ...a,
-            liquidUsdc: newLiquid,
-            totalEffectiveUsdc: newTotal,
-            safeToInvestUsdc: newSafe,
-          }
-          : a
-      )
-    );
-
-    const tx = hex(`tx-fund-${Date.now()}`);
-    appendJournalVoucher({
-      timestamp: new Date().toISOString(),
-      accountId,
-      actionType: "DEPOSIT",
-      debitAccount: `${accountId}:liquid`,
-      creditAccount: `external:${method.toLowerCase()}`,
-      amountUsdc,
-      documentRef: `DEP-${Date.now().toString().slice(-4)}`,
-      txHash: tx,
-    });
-
-    setAuditEvents(prev => [
-      {
-        logId: String(Date.now()).slice(-4),
-        accountId,
-        actionType: "DEPOSIT",
-        amountUsdc,
-        isAutonomous: false,
-        txHash: tx,
-        reason: `Manual treasury deposit of ${amountUsdc} USDC credited via ${method}.`,
-        createdAt: new Date().toISOString(),
-        actorAgent: "TreasuryAdmin",
-      },
-      ...prev,
-    ]);
+    setApiError(null);
+    await refreshData();
   };
-
-
 
   return (
     <TreasuryContext.Provider
@@ -809,12 +1241,25 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
         circuitBreakerTripped,
         circuitBreakerReason,
         tripCircuitBreaker,
+        disarmCircuitBreaker,
         resetCircuitBreaker,
         sweepExcessLiquidity,
         recallLiquidity,
+        yieldAprPct,
         notifications,
+        unreadCount,
         markNotificationRead,
+        markAllNotificationsRead,
+        toasts,
+        dismissToast,
         auditEvents,
+        sseStatus,
+        llmMode,
+        llmModeLoading,
+        toggleLlmMode,
+        apiError,
+        clearApiError,
+        isLoadingData,
         wizardStep,
         setWizardStep,
         wizardCompleted,

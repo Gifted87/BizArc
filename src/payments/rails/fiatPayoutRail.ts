@@ -202,10 +202,12 @@ export class FiatPayoutRail {
           reason: `Fiat ${subMethod} payout to ${intent.vendorName} exceeds threshold ($${this.humanGateThresholdUsdc.toFixed(2)} USDC)`,
           status: "PENDING",
           payload: {
+            intent,
             vendorId: intent.vendorId,
             subMethod,
             beneficiaryBank: bank,
             allocations,
+            rail: "FIAT_PAYOUT",
           },
         });
       } catch {
@@ -236,7 +238,6 @@ export class FiatPayoutRail {
     try {
       const executor = this.executor ?? new ArcTransactionExecutor();
       const amountBigInt = BigInt(Math.floor(intent.amountUsdc * 1_000_000));
-      const settlementRecipient = (process.env.FIAT_SETTLEMENT_VAULT_ADDRESS || "0x4444444444444444444444444444444444444444") as `0x${string}`;
       const configuredRecipient = process.env.FIAT_SETTLEMENT_VAULT_ADDRESS;
       if (!configuredRecipient && !(process.env.NODE_ENV === "test" && process.env.ENABLE_MOCKS === "true")) {
         return {
@@ -290,7 +291,6 @@ export class FiatPayoutRail {
       }
     }
 
-    let circlePayoutRef = `CIR-${subMethod}-${payoutId.slice(7, 15).toUpperCase()}`;
     let circlePayoutRef: string | undefined;
     let cardPayoutRef: string | undefined;
     let imadOmadTrace: string | undefined;
@@ -307,29 +307,53 @@ export class FiatPayoutRail {
           if (subMethod === "PUSH_TO_CARD") {
             destinationId = bank.ibanOrAccountNumber;
           } else {
-            const endpoint = subMethod === "ACH" ? "banks/ach" : "banks/wires";
+            const endpoint =
+              subMethod === "SEPA"
+                ? "banks/sepa"
+                : subMethod === "ACH"
+                  ? "banks/ach"
+                  : "banks/wires";
+            const bankRegistrationPayload =
+              subMethod === "SEPA"
+                ? {
+                    idempotencyKey: `recip_${payoutId}`,
+                    iban: bank.ibanOrAccountNumber,
+                    billingDetails: {
+                      name: bank.accountHolderName,
+                      country: bank.bankCountry || "DE",
+                      line1: "100 Settlement Way",
+                      city: "Frankfurt",
+                      postalCode: "60311",
+                    },
+                    bankAddress: {
+                      bankName: bank.bankName || "SEPA Clearing Bank",
+                      country: bank.bankCountry || "DE",
+                    },
+                  }
+                : {
+                    idempotencyKey: `recip_${payoutId}`,
+                    accountNumber: bank.ibanOrAccountNumber,
+                    routingNumber: bank.routingOrSwift,
+                    billingDetails: {
+                      name: bank.accountHolderName,
+                      country: bank.bankCountry || "US",
+                      line1: "100 Settlement Way",
+                      city: "New York",
+                      postalCode: "10001",
+                    },
+                    bankAddress: {
+                      bankName: bank.bankName || "Commercial Clearing Bank",
+                      country: bank.bankCountry || "US",
+                    },
+                  };
+
             const regResp = await fetch(`${circleBaseUrl}/v1/businessAccount/${endpoint}`, {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",
                 Authorization: `Bearer ${process.env.CIRCLE_API_KEY}`,
               },
-              body: JSON.stringify({
-                idempotencyKey: `recip_${payoutId}`,
-                accountNumber: bank.ibanOrAccountNumber,
-                routingNumber: bank.routingOrSwift,
-                billingDetails: {
-                  name: bank.accountHolderName,
-                  country: bank.bankCountry || "US",
-                  line1: "100 Settlement Way",
-                  city: "New York",
-                  postalCode: "10001",
-                },
-                bankAddress: {
-                  bankName: bank.bankName || "Commercial Clearing Bank",
-                  country: bank.bankCountry || "US",
-                },
-              }),
+              body: JSON.stringify(bankRegistrationPayload),
             });
             const regData: any = await regResp.json();
             if (regData?.data?.id) {
@@ -339,6 +363,16 @@ export class FiatPayoutRail {
             }
           }
         }
+
+        const destinationType =
+          subMethod === "PUSH_TO_CARD"
+            ? "card"
+            : subMethod === "SEPA"
+              ? "sepa"
+              : subMethod === "ACH"
+                ? "ach"
+                : "wire";
+        const payoutCurrency = subMethod === "SEPA" ? "EUR" : "USD";
 
         const circleResp = await fetch(`${circleBaseUrl}/v1/payouts`, {
           method: "POST",
@@ -350,11 +384,10 @@ export class FiatPayoutRail {
             idempotencyKey: payoutId,
             source: { type: "wallet", id: process.env.CIRCLE_MASTER_WALLET_ID || "master" },
             destination: {
-              type: subMethod === "PUSH_TO_CARD" ? "card" : "wire",
-              id: bank.ibanOrAccountNumber,
+              type: destinationType,
               id: destinationId,
             },
-            amount: { amount: intent.amountUsdc.toFixed(2), currency: "USD" },
+            amount: { amount: intent.amountUsdc.toFixed(2), currency: payoutCurrency },
             metadata: {
               beneficiaryEmail: intent.vendorId,
               invoiceId: intent.invoiceId,
@@ -404,37 +437,23 @@ export class FiatPayoutRail {
 
     // Set estimated settlement arrival timeline
     if (subMethod === "PUSH_TO_CARD") {
-      cardPayoutRef = `CIR-CARD-${payoutId.slice(7, 15).toUpperCase()}`;
-      circlePayoutRef = cardPayoutRef;
-      // Real-time payout: arrives within 5 minutes
-      arrivalDate = new Date(Date.now() + 5 * 60 * 1000);
       arrivalDate = new Date(Date.now() + 5 * 60 * 1000); // Real-time: 5 minutes
       if (!circlePayoutRef) {
         cardPayoutRef = `CIR-CARD-${payoutId.slice(7, 15).toUpperCase()}`;
         circlePayoutRef = cardPayoutRef;
       }
     } else if (subMethod === "SEPA") {
-      circlePayoutRef = `CIR-SEPA-${payoutId.slice(7, 15).toUpperCase()}`;
-      // SEPA Instant: arrives within 30 seconds
-      arrivalDate = new Date(Date.now() + 30 * 1000);
       arrivalDate = new Date(Date.now() + 30 * 1000); // SEPA Instant: 30 seconds
       if (!circlePayoutRef) {
         circlePayoutRef = `CIR-SEPA-${payoutId.slice(7, 15).toUpperCase()}`;
       }
     } else if (subMethod === "ACH") {
-      circlePayoutRef = `CIR-ACH-${payoutId.slice(7, 15).toUpperCase()}`;
-      // Standard ACH: 1-2 business days
-      arrivalDate = new Date(Date.now() + 24 * 3600 * 1000);
       arrivalDate = new Date(Date.now() + 24 * 3600 * 1000); // ACH: 1 business day
       if (!circlePayoutRef) {
         circlePayoutRef = `CIR-ACH-${payoutId.slice(7, 15).toUpperCase()}`;
       }
     } else {
       // FEDWIRE / SWIFT
-      circlePayoutRef = `CIR-WIRE-${payoutId.slice(7, 15).toUpperCase()}`;
-      imadOmadTrace = `IMAD${Date.now().toString().slice(-8)}`;
-      // Same-day Fedwire: 2 hours
-      arrivalDate = new Date(Date.now() + 2 * 3600 * 1000);
       arrivalDate = new Date(Date.now() + 2 * 3600 * 1000); // Fedwire: 2 hours
       if (!circlePayoutRef) {
         circlePayoutRef = `CIR-WIRE-${payoutId.slice(7, 15).toUpperCase()}`;
@@ -448,6 +467,7 @@ export class FiatPayoutRail {
       await FiatPayoutRepo.createPayoutRecord({
         payout_id: payoutId,
         account_id: primaryAccountId,
+        company_id: (intent as any).companyId,
         vendor_id: intent.vendorId,
         amount_usdc: intent.amountUsdc,
         fee_usdc: 0.0,

@@ -1,20 +1,28 @@
 import React, { useState } from "react";
-import { useTreasury } from "../context/TreasuryContext";
-import { Button, Badge, Panel } from "../primitives";
-import { MEMBERSHIPS } from "../fixtures";
-import type * as T from "../types";
+import { useNavigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
+import { Button, Badge, Banner } from "../primitives";
 
 export function TenantSwitcherModal({ onClose }: { onClose: () => void }) {
-  const { company, switchCompany, setActiveView } = useTreasury();
+  const { tenants, tenant, switchTenant } = useAuth();
+  const navigate = useNavigate();
   const [busyCompanyId, setBusyCompanyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const activeId = tenant?.tenant_id || tenant?.companyId || tenant?.id || "";
 
   const handleSelectCompany = async (companyId: string) => {
+    setError(null);
     setBusyCompanyId(companyId);
     try {
-      await switchCompany(companyId);
+      const res = await switchTenant(companyId);
+      if (!res.success) {
+        setError(res.error || "Failed to switch organization.");
+        return;
+      }
       onClose();
-    } catch (e) {
-      console.error("Failed to switch company:", e);
+    } catch (e: any) {
+      setError(e?.message || "Failed to switch organization.");
     } finally {
       setBusyCompanyId(null);
     }
@@ -80,87 +88,107 @@ export function TenantSwitcherModal({ onClose }: { onClose: () => void }) {
             Select an authorized enterprise entity to switch ledger context, active signing keys, and autonomous policy profiles:
           </p>
 
+          {error && <Banner tone="danger">{error}</Banner>}
+
           <div style={{ display: "grid", gap: 10 }}>
-            {MEMBERSHIPS.map((m) => {
-              const isActive = company.companyId === m.companyId;
-              const isSwitching = busyCompanyId === m.companyId;
+            {tenants.length === 0 ? (
+              <div
+                style={{
+                  padding: 16,
+                  borderRadius: "var(--r-ctl)",
+                  border: "1px dashed var(--rule-strong)",
+                  textAlign: "center",
+                  fontSize: "0.85rem",
+                  color: "var(--ink-2)",
+                }}
+              >
+                No organizations are linked to your current session.
+              </div>
+            ) : (
+              tenants.map((m) => {
+                const tid = m.tenant_id || m.companyId || m.id;
+                const displayName = m.company_name || m.companyName || m.name || tid;
+                const isActive = Boolean(activeId && tid === activeId);
+                const isSwitching = busyCompanyId === tid;
 
-              return (
-                <div
-                  key={m.companyId}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    padding: "14px 16px",
-                    borderRadius: "var(--r-sm)",
-                    border: isActive
-                      ? "2px solid var(--ink)"
-                      : "1px solid var(--rule)",
-                    backgroundColor: isActive
-                      ? "var(--surface-muted)"
-                      : "var(--paper)",
-                    transition: "all 0.15s ease",
-                  }}
-                >
-                  <div style={{ display: "grid", gap: 4 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <strong style={{ fontSize: "0.95rem", color: "var(--ink)" }}>
-                        {m.companyName}
-                      </strong>
-                      {isActive && <Badge tone="gate">Active Entity</Badge>}
-                    </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        fontSize: "0.8rem",
-                        color: "var(--ink-2)",
-                      }}
-                    >
-                      <span>Role: <strong>{m.role}</strong></span>
-                      <span>•</span>
-                      <span>Network: {m.network}</span>
-                      <span>•</span>
-                      <span className="bz-mono bz-faint">{m.companyId}</span>
-                    </div>
-                  </div>
-
-                  <div>
-                    {isActive ? (
-                      <span
+                return (
+                  <div
+                    key={tid}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: "14px 16px",
+                      borderRadius: "var(--r-ctl)",
+                      border: isActive
+                        ? "2px solid var(--ink)"
+                        : "1px solid var(--rule)",
+                      backgroundColor: isActive
+                        ? "var(--sunken)"
+                        : "var(--paper)",
+                      transition: "all 0.15s ease",
+                    }}
+                  >
+                    <div style={{ display: "grid", gap: 4 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <strong style={{ fontSize: "0.95rem", color: "var(--ink)" }}>
+                          {displayName}
+                        </strong>
+                        {isActive && <Badge tone="gate">Active Entity</Badge>}
+                      </div>
+                      <div
                         style={{
-                          fontSize: "0.85rem",
-                          fontWeight: 600,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: "0.8rem",
                           color: "var(--ink-2)",
-                          padding: "6px 12px",
                         }}
                       >
-                        Current
-                      </span>
-                    ) : (
-                      <Button
-                        variant="secondary"
-                        loading={isSwitching}
-                        onClick={() => handleSelectCompany(m.companyId)}
-                        style={{ fontSize: "0.85rem", padding: "6px 14px" }}
-                      >
-                        Switch
-                      </Button>
-                    )}
+                        <span>Role: <strong>{m.role || "MEMBER"}</strong></span>
+                        <span>•</span>
+                        <span>Network: {m.network || "Arc Testnet"}</span>
+                        <span>•</span>
+                        <span className="bz-hash bz-faint">{tid}</span>
+                      </div>
+                    </div>
+
+                    <div>
+                      {isActive ? (
+                        <span
+                          style={{
+                            fontSize: "0.85rem",
+                            fontWeight: 600,
+                            color: "var(--ink-2)",
+                            padding: "6px 12px",
+                          }}
+                        >
+                          Current
+                        </span>
+                      ) : (
+                        <Button
+                          variant="secondary"
+                          loading={isSwitching}
+                          disabled={busyCompanyId !== null}
+                          onClick={() => handleSelectCompany(tid)}
+                          style={{ fontSize: "0.85rem", padding: "6px 14px" }}
+                        >
+                          Switch
+                        </Button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
 
           <div
             style={{
               marginTop: 12,
               padding: 14,
-              backgroundColor: "var(--surface-muted)",
-              borderRadius: "var(--r-sm)",
+              backgroundColor: "var(--sunken)",
+              borderRadius: "var(--r-ctl)",
               border: "1px dashed var(--rule-strong)",
               display: "flex",
               justifyContent: "space-between",
@@ -169,7 +197,7 @@ export function TenantSwitcherModal({ onClose }: { onClose: () => void }) {
           >
             <div>
               <strong style={{ fontSize: "0.85rem", display: "block" }}>
-                Add New Corporate Entity
+                Create New Workspace
               </strong>
               <span className="bz-faint" style={{ fontSize: "0.8rem" }}>
                 Launch Enterprise Onboarding Wizard for a new legal entity.
@@ -180,10 +208,10 @@ export function TenantSwitcherModal({ onClose }: { onClose: () => void }) {
               style={{ fontSize: "0.85rem" }}
               onClick={() => {
                 onClose();
-                setActiveView("onboarding");
+                navigate("/onboarding");
               }}
             >
-              + Onboard Entity
+              + New Company
             </Button>
           </div>
         </div>
@@ -194,7 +222,7 @@ export function TenantSwitcherModal({ onClose }: { onClose: () => void }) {
             justifyContent: "flex-end",
             padding: "14px 20px",
             borderTop: "1px solid var(--rule)",
-            backgroundColor: "var(--surface-muted)",
+            backgroundColor: "var(--sunken)",
           }}
         >
           <Button variant="quiet" onClick={onClose}>

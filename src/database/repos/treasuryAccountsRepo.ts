@@ -58,7 +58,6 @@ export class TreasuryAccountsRepo {
         account_declared_policies
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
       ON CONFLICT (account_id) DO UPDATE SET
-        company_id = EXCLUDED.company_id,
         name = EXCLUDED.name,
         role = EXCLUDED.role,
         wallet_address = EXCLUDED.wallet_address,
@@ -74,6 +73,7 @@ export class TreasuryAccountsRepo {
         max_autonomous_sweep_usdc = EXCLUDED.max_autonomous_sweep_usdc,
         exclude_from_waterfall = EXCLUDED.exclude_from_waterfall,
         account_declared_policies = EXCLUDED.account_declared_policies
+      WHERE treasury_accounts.company_id = EXCLUDED.company_id
       RETURNING *;
     `;
     const values = [
@@ -97,6 +97,13 @@ export class TreasuryAccountsRepo {
     ];
 
     const result = await DbClient.query(text, values);
+    if (result.rows.length === 0) {
+      const err = new Error(
+        `Tenant conflict: treasury account ${account.account_id} belongs to another organization.`
+      );
+      (err as any).statusCode = 409;
+      throw err;
+    }
     return mapRow(result.rows[0]);
   }
 
@@ -143,8 +150,18 @@ export class TreasuryAccountsRepo {
   public static async updateAccountFloor(
     accountId: string,
     minOperatingFloorUsdc: number,
-    safetyBufferRatio: number
+    safetyBufferRatio: number,
+    companyId?: string
   ): Promise<void> {
+    if (companyId) {
+      const text = `
+        UPDATE treasury_accounts
+        SET min_operating_floor_usdc = $1, safety_buffer_ratio = $2
+        WHERE account_id = $3 AND company_id = $4;
+      `;
+      await DbClient.query(text, [minOperatingFloorUsdc, safetyBufferRatio, accountId, companyId]);
+      return;
+    }
     const text = `
       UPDATE treasury_accounts
       SET min_operating_floor_usdc = $1, safety_buffer_ratio = $2
@@ -155,8 +172,18 @@ export class TreasuryAccountsRepo {
 
   public static async setAccountActive(
     accountId: string,
-    isActive: boolean
+    isActive: boolean,
+    companyId?: string
   ): Promise<void> {
+    if (companyId) {
+      const text = `
+        UPDATE treasury_accounts
+        SET is_active = $1
+        WHERE account_id = $2 AND company_id = $3;
+      `;
+      await DbClient.query(text, [isActive, accountId, companyId]);
+      return;
+    }
     const text = `
       UPDATE treasury_accounts
       SET is_active = $1

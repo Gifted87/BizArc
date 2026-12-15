@@ -9,8 +9,8 @@ import { TreasuryAccountsRepo } from "../database/repos/treasuryAccountsRepo.js"
 import { ErpSyncRepo } from "../database/repos/erpSyncRepo.js";
 import { DynamicRecordsService } from "../records/dynamicRecordsService.js";
 import { DisbursalVaultRail } from "./rails/disbursalVaultRail.js";
-import { ModularSessionKeyRail } from "./rails/modularSessionKeyRail.js";
-import { Erc3009AuthorizationRail } from "./rails/erc3009AuthorizationRail.js";
+import { ModularSessionKeyRail, ModularSessionKeyRailAlias } from "./rails/modularSessionKeyRail.js";
+import { Erc3009AuthorizationRail, Erc3009AuthorizationPayload } from "./rails/erc3009AuthorizationRail.js";
 import { GatewayX402Rail } from "./rails/gatewayX402Rail.js";
 import { FiatPayoutRail } from "./rails/fiatPayoutRail.js";
 import { AuthorizationGate } from "../security/authorizationGate.js";
@@ -21,6 +21,15 @@ import {
   UniversalDisbursalIntent,
   UniversalDisbursalExecutionResult,
 } from "./rails/types.js";
+
+export type RoutablePaymentRail = PaymentRailType | ModularSessionKeyRailAlias;
+
+export interface RouterDisbursalIntent extends UniversalDisbursalIntent {
+  erc3009Authorization?: Partial<Erc3009AuthorizationPayload>;
+  approvalNonce?: bigint | string | number;
+  approvalDeadline?: bigint | string | number;
+  companyId?: string;
+}
 
 export class UniversalPaymentRouter {
   private disbursalVaultRail: DisbursalVaultRail;
@@ -53,14 +62,18 @@ export class UniversalPaymentRouter {
    * 7. Automatic Recall from USYC: If cash is invested, automatically pulls funds from USYC.
    */
   public async routeAndExecute(params: {
-    intent: UniversalDisbursalIntent;
+    intent: RouterDisbursalIntent;
     accountBalances?: Record<string, number>;
     adminSignature?: `0x${string}`;
-    overrideRail?: PaymentRailType;
+    overrideRail?: RoutablePaymentRail;
     clearanceCode?: string;
     sprsRequestId?: string;
   }): Promise<UniversalDisbursalExecutionResult> {
-    const { intent, adminSignature, overrideRail, clearanceCode, sprsRequestId } = params;
+    const { intent, adminSignature, clearanceCode, sprsRequestId } = params;
+    const overrideRail: PaymentRailType | undefined =
+      params.overrideRail && ModularSessionKeyRail.isSessionKeyRail(params.overrideRail)
+        ? "MODULAR_SESSION_KEY"
+        : (params.overrideRail as PaymentRailType | undefined);
 
     // ─────────────────────────────────────────────────────────────────────────────
     // TWO-LAYER AUTHORIZATION CHECK: Enforcer Agent (Layer 1) vs Human SPRS (Layer 2)
@@ -252,12 +265,15 @@ export class UniversalPaymentRouter {
       intent.serviceUrl = vendorPreference.service_endpoint_url;
     }
 
-    // Determine target rail
-    const activeRail: PaymentRailType =
+    // Determine target rail (normalizing MODULAR_SESSION_KEYS alias -> MODULAR_SESSION_KEY)
+    const rawTargetRail =
       overrideRail ||
       vendorPreference?.preferred_rail ||
       (vendorRecord as any)?.payout_rail ||
       (intent.beneficiaryBank ? "FIAT_PAYOUT" : intent.serviceUrl ? "GATEWAY_X402" : "DISBURSAL_VAULT");
+    const activeRail: PaymentRailType = ModularSessionKeyRail.isSessionKeyRail(rawTargetRail)
+      ? "MODULAR_SESSION_KEY"
+      : (rawTargetRail as PaymentRailType);
 
     if (!vendorRecord && (intent.payoutAddress || intent.serviceUrl || intent.beneficiaryBank)) {
       vendorRecord = await VendorMasterRepo.registerVendor({
@@ -352,11 +368,17 @@ export class UniversalPaymentRouter {
         railResult = await this.disbursalVaultRail.execute(
           intent,
           allocationResult.allocations,
-          adminSignature
+          adminSignature,
+          {
+            permissionRequestId: sprsRequestId || intent.sprsRequestId,
+            nonce: intent.approvalNonce,
+            deadline: intent.approvalDeadline,
+          }
         );
         break;
 
       case "MODULAR_SESSION_KEY":
+      case ("MODULAR_SESSION_KEYS" as PaymentRailType):
         railResult = await this.modularSessionKeyRail.execute(
           intent,
           allocationResult.allocations,
@@ -367,7 +389,8 @@ export class UniversalPaymentRouter {
       case "ERC3009_AUTHORIZATION":
         railResult = await this.erc3009Rail.execute(
           intent,
-          allocationResult.allocations
+          allocationResult.allocations,
+          intent.erc3009Authorization
         );
         break;
 

@@ -77,8 +77,18 @@ export class SessionKeyRepo {
   ): Promise<void> {
     const text = `
       UPDATE session_key_registry
-      SET current_cycle_spent_usdc = current_cycle_spent_usdc + $2,
-          last_executed_timestamp = $3,
+      SET current_cycle_spent_usdc = CASE
+            WHEN last_executed_timestamp IS NULL
+              OR ($3 - last_executed_timestamp) >= cycle_duration_seconds
+            THEN $2
+            ELSE current_cycle_spent_usdc + $2
+          END,
+          last_executed_timestamp = CASE
+            WHEN last_executed_timestamp IS NULL
+              OR ($3 - last_executed_timestamp) >= cycle_duration_seconds
+            THEN $3
+            ELSE last_executed_timestamp
+          END,
           updated_at = NOW()
       WHERE session_key_id = $1;
     `;

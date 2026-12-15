@@ -110,7 +110,16 @@ export interface Member {
   userId: string;
   name: string;
   email: string;
-  role: "CFO" | "ADMIN" | "APPROVER" | "OPERATOR" | "VIEWER";
+  role:
+    | "OWNER"
+    | "CFO"
+    | "ADMIN"
+    | "TREASURY_OFFICER"
+    | "AP_SPECIALIST"
+    | "APPROVER"
+    | "OPERATOR"
+    | "AUDITOR"
+    | "VIEWER";
   status: "ACTIVE" | "INVITED" | "SUSPENDED";
   emailVerified: boolean;
   mfaEnabled: boolean;

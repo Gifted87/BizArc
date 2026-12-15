@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useTreasury } from "../context/TreasuryContext";
 import { Button, Field, UsdcInput, Select, Banner, TextInput } from "../primitives";
 import { formatUsdc, isUsdc } from "../money";
@@ -7,9 +7,18 @@ import { treasuryApi } from "../api/treasuryApi";
 export function TransferModal({ onClose }: { onClose: () => void }) {
   const { accounts, refreshData } = useTreasury();
 
-  const [fromAccountId, setFromAccountId] = useState(accounts[0]?.accountId || "acc_treasury");
-  const [toAccountId, setToAccountId] = useState(accounts[1]?.accountId || "acc_dev");
+  const [fromAccountId, setFromAccountId] = useState(accounts[0]?.accountId || "");
+  const [toAccountId, setToAccountId] = useState(accounts[1]?.accountId || "");
   const [amountUsdc, setAmountUsdc] = useState("5000.000000");
+
+  useEffect(() => {
+    if (!fromAccountId && accounts[0]?.accountId) {
+      setFromAccountId(accounts[0].accountId);
+    }
+    if (!toAccountId && accounts[1]?.accountId) {
+      setToAccountId(accounts[1].accountId);
+    }
+  }, [accounts, fromAccountId, toAccountId]);
   const [memo, setMemo] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string>();
@@ -68,7 +77,6 @@ export function TransferModal({ onClose }: { onClose: () => void }) {
 
   const accountOptions = accounts.map((a) => ({
     value: a.accountId,
-    label: `${a.name} (${formatUsdc(a.liquidUsdc, { compact: true })})`,
     label: `${a.name} (${formatUsdc(a.liquidUsdc, { symbol: true })})`,
   }));
 
@@ -76,7 +84,6 @@ export function TransferModal({ onClose }: { onClose: () => void }) {
     .filter((a) => a.accountId !== fromAccountId)
     .map((a) => ({
       value: a.accountId,
-      label: `${a.name} (${formatUsdc(a.liquidUsdc, { compact: true })})`,
       label: `${a.name} (${formatUsdc(a.liquidUsdc, { symbol: true })})`,
     }));
 

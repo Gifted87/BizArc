@@ -180,7 +180,6 @@ export class OnboardingWizardService implements IOnboardingWizardService {
           throw new Error("STEP_4_VALIDATION: At least one operating account must be configured in Step 4.");
         }
 
-        const validRoles: AccountRole[] = ["TREASURY_RESERVE", "PAYROLL", "OPEX_DEV", "OPEX_GROWTH", "OPEX_LEGAL", "TAX_ESCROW", "DEFI_DISPATCH"];
         const seenIds = new Set<string>();
 
         const validatedAccounts = stepPayload.accounts.map((acc: any) => {
@@ -192,23 +191,24 @@ export class OnboardingWizardService implements IOnboardingWizardService {
           }
           seenIds.add(acc.accountId);
 
-          if (!validRoles.includes(acc.role)) {
-            throw new Error(`STEP_4_VALIDATION: Invalid role '${acc.role}' for account '${acc.accountId}'. Valid roles: ${validRoles.join(", ")}`);
+          const normalizedRole = String(acc.role).trim().toUpperCase().slice(0, 32);
+          if (!normalizedRole) {
+            throw new Error(`STEP_4_VALIDATION: Account '${acc.accountId}' must specify a non-empty role/purpose.`);
           }
 
           return {
             accountId: acc.accountId,
             name: acc.name,
-            role: acc.role,
-            minOperatingFloorUsdc: Number(acc.minOperatingFloorUsdc ?? (acc.role === "PAYROLL" ? 100.0 : 50.0)),
-            safetyBufferRatio: Number(acc.safetyBufferRatio ?? (acc.role === "PAYROLL" ? 1.25 : 1.20)),
-            perTxCapUsdc: Number(acc.perTxCapUsdc ?? 500.0),
+            role: normalizedRole,
+            minOperatingFloorUsdc: Number(acc.minOperatingFloorUsdc ?? 500.0),
+            safetyBufferRatio: Number(acc.safetyBufferRatio ?? 1.20),
+            perTxCapUsdc: Number(acc.perTxCapUsdc ?? 1000.0),
             dailyCapUsdc: Number(acc.dailyCapUsdc ?? 5000.0),
             weeklyCapUsdc: Number(acc.weeklyCapUsdc ?? 25000.0),
             monthlyCapUsdc: Number(acc.monthlyCapUsdc ?? 100000.0),
-            authorizedCategories: Array.isArray(acc.authorizedCategories) ? acc.authorizedCategories : ["GENERAL_OPEX"],
-            maxAutonomousSweepUsdc: Number(acc.maxAutonomousSweepUsdc ?? (acc.role === "PAYROLL" ? 0.0 : 1000.0)),
-            excludeFromWaterfall: acc.role === "PAYROLL" ? true : Boolean(acc.excludeFromWaterfall),
+            authorizedCategories: Array.isArray(acc.authorizedCategories) ? acc.authorizedCategories : [],
+            maxAutonomousSweepUsdc: Number(acc.maxAutonomousSweepUsdc ?? 0.0),
+            excludeFromWaterfall: Boolean(acc.excludeFromWaterfall),
             walletAddress: acc.walletAddress || null,
           };
         });
@@ -349,15 +349,15 @@ export class OnboardingWizardService implements IOnboardingWizardService {
         accountId: cc.accountId || cc.id,
         name: cc.name,
         role: cc.role || "OPEX_DEV",
-        minOperatingFloorUsdc: cc.monthlyCommittedSpend ? Math.max(50.0, cc.monthlyCommittedSpend * 0.1) : 50.0,
-        safetyBufferRatio: cc.role === "PAYROLL" ? 1.25 : 1.20,
+        minOperatingFloorUsdc: cc.monthlyCommittedSpend ? Math.max(50.0, cc.monthlyCommittedSpend * 0.1) : 500.0,
+        safetyBufferRatio: Number(cc.safetyBufferRatio ?? 1.20),
         perTxCapUsdc: 2500.0,
         dailyCapUsdc: 15000.0,
         weeklyCapUsdc: 50000.0,
         monthlyCapUsdc: 200000.0,
         authorizedCategories: cc.categories || ["INFRASTRUCTURE", "SAAS", "GENERAL_OPEX"],
-        maxAutonomousSweepUsdc: cc.role === "PAYROLL" ? 0.0 : 5000.0,
-        excludeFromWaterfall: cc.role === "PAYROLL",
+        maxAutonomousSweepUsdc: Number(cc.maxAutonomousSweepUsdc ?? 5000.0),
+        excludeFromWaterfall: Boolean(cc.excludeFromWaterfall),
         walletAddress: null,
       }));
     }
@@ -447,11 +447,32 @@ export class OnboardingWizardService implements IOnboardingWizardService {
     const draft = session.draft_payload;
     const companyId = session.company_id;
 
-    if (!draft.step4_accounts || draft.step4_accounts.length === 0) {
-      throw new Error("ACTIVATION_FAILED: No operating accounts found in wizard draft. Step 4 must be completed.");
+    const existingPersistedAccounts = await TreasuryAccountsRepo.getAccountsByCompany(companyId);
+    const draftAccounts: any[] = Array.isArray(draft.step4_accounts) ? draft.step4_accounts : [];
+    const accounts: any[] =
+      existingPersistedAccounts.length > 0
+        ? existingPersistedAccounts.map((pa) => ({
+            accountId: pa.account_id,
+            name: pa.name,
+            role: pa.role,
+            minOperatingFloorUsdc: pa.min_operating_floor_usdc,
+            safetyBufferRatio: pa.safety_buffer_ratio,
+            perTxCapUsdc: pa.per_tx_cap_usdc,
+            dailyCapUsdc: pa.daily_cap_usdc,
+            weeklyCapUsdc: pa.weekly_cap_usdc,
+            monthlyCapUsdc: pa.monthly_cap_usdc,
+            authorizedCategories: pa.authorized_categories,
+            maxAutonomousSweepUsdc: pa.max_autonomous_sweep_usdc,
+            excludeFromWaterfall: pa.exclude_from_waterfall,
+            walletAddress: pa.wallet_address,
+            accountDeclaredPolicies: pa.account_declared_policies,
+          }))
+        : draftAccounts;
+
+    if (accounts.length === 0) {
+      throw new Error("ACTIVATION_FAILED: At least one operating account must be created before activation.");
     }
 
-    const accounts: any[] = draft.step4_accounts;
     const liabilities: any[] = draft.step5_liabilities || [];
     const profileData = draft.step1_profile || { companyName: companyId };
     const declaredPolicies = draft.step3_declared_policies || {};
@@ -519,19 +540,30 @@ export class OnboardingWizardService implements IOnboardingWizardService {
       };
       await CompanyProfileRepo.upsertProfile(profileRecord);
 
-      // 3. Provision Step 4 Operating Accounts
+      // 3. Provision Step 4 Operating Accounts (never fabricate sha256 wallet addresses)
+      const persistedAccountMap = new Map(
+        existingPersistedAccounts.map((a) => [a.account_id, a])
+      );
       for (const acc of accounts) {
-        const deterministicWallet: `0x${string}` = acc.walletAddress && acc.walletAddress.startsWith("0x")
-          ? acc.walletAddress
-          : (`0x${crypto.createHash("sha256").update(`${companyId}:${acc.accountId}`).digest("hex").slice(0, 40)}` as `0x${string}`);
+        const existingAcc = persistedAccountMap.get(acc.accountId);
+        const rawAddr =
+          (typeof acc.walletAddress === "string" && /^0x[a-fA-F0-9]{40}$/.test(acc.walletAddress.trim())
+            ? acc.walletAddress.trim().toLowerCase()
+            : null) || existingAcc?.wallet_address;
+
+        if (!rawAddr) {
+          throw new Error(
+            `ACTIVATION_FAILED: Account '${acc.name || acc.accountId}' does not have a valid Arc L1 or Circle wallet address.`
+          );
+        }
 
         await TreasuryAccountsRepo.upsertAccount({
           account_id: acc.accountId,
           company_id: companyId,
           name: acc.name,
           role: acc.role,
-          wallet_address: deterministicWallet,
-          chain_id: 5042002, // Arc Testnet
+          wallet_address: rawAddr as `0x${string}`,
+          chain_id: Number(process.env.ARC_CHAIN_ID || 5042002),
           min_operating_floor_usdc: acc.minOperatingFloorUsdc,
           safety_buffer_ratio: acc.safetyBufferRatio,
           is_active: true,
@@ -542,12 +574,23 @@ export class OnboardingWizardService implements IOnboardingWizardService {
           authorized_categories: acc.authorizedCategories,
           max_autonomous_sweep_usdc: acc.maxAutonomousSweepUsdc,
           exclude_from_waterfall: acc.excludeFromWaterfall,
-          account_declared_policies: acc.accountDeclaredPolicies || {},
+          account_declared_policies: acc.accountDeclaredPolicies || existingAcc?.account_declared_policies || {},
         });
       }
 
-      // 4. Register Vendors & Provision Step 5 Liabilities with Unified Fiat/Crypto Settings
+      // 4. Register Vendors & Provision Step 5 Liabilities (skip duplicates already persisted during Step 3)
+      const existingCompanyLiabs = await LiabilityRepo.getLiabilitiesByCompany(companyId).catch(() => []);
       for (const liab of liabilities) {
+        const alreadyPersisted = existingCompanyLiabs.some(
+          (e) =>
+            (liab.liabilityId && e.liability_id === liab.liabilityId) ||
+            (e.account_id === liab.accountId &&
+              e.vendor_id === liab.vendorId &&
+              e.title.toLowerCase() === String(liab.title || "").toLowerCase())
+        );
+        if (alreadyPersisted) {
+          continue;
+        }
         let bankAccountId: string | undefined;
         const isFiat = liab.preferredPaymentRail === "FIAT_PAYOUT" || !!liab.fiatDetails;
 
@@ -643,21 +686,24 @@ export class OnboardingWizardService implements IOnboardingWizardService {
         });
 
         if (liab.preferredPaymentRail === "MODULAR_SESSION_KEY") {
-          const sessionKeyId = liab.paymentRailConfig?.sessionKeyId || `session_${liab.vendorId}`;
-          const maxCycleUsdc = Number(liab.paymentRailConfig?.maxAmountPerCycleUsdc || liab.amountUsdc * 2 || 1000.0);
-          const cycleDuration = Number(liab.paymentRailConfig?.cycleDurationSeconds || 30 * 86400);
-          const validUntil = Math.floor(Date.now() / 1000) + 365 * 86400;
-          await SessionKeyRepo.upsertSessionKey({
-            session_key_id: sessionKeyId,
-            account_id: liab.accountId,
-            allowed_recipient: payoutAddr as `0x${string}`,
-            max_amount_per_cycle_usdc: maxCycleUsdc,
-            cycle_duration_seconds: cycleDuration,
-            current_cycle_spent_usdc: 0,
-            valid_until_timestamp: validUntil,
-            public_key_hex: `0x${crypto.createHash("sha256").update(`${companyId}:${sessionKeyId}`).digest("hex")}`,
-            is_active: true,
-          });
+          const explicitPubKey = liab.paymentRailConfig?.publicKeyHex;
+          if (typeof explicitPubKey === "string" && /^0x[a-fA-F0-9]+$/.test(explicitPubKey.trim())) {
+            const sessionKeyId = liab.paymentRailConfig?.sessionKeyId || `session_${liab.vendorId}`;
+            const maxCycleUsdc = Number(liab.paymentRailConfig?.maxAmountPerCycleUsdc || liab.amountUsdc * 2 || 1000.0);
+            const cycleDuration = Number(liab.paymentRailConfig?.cycleDurationSeconds || 30 * 86400);
+            const validUntil = Math.floor(Date.now() / 1000) + 365 * 86400;
+            await SessionKeyRepo.upsertSessionKey({
+              session_key_id: sessionKeyId,
+              account_id: liab.accountId,
+              allowed_recipient: payoutAddr as `0x${string}`,
+              max_amount_per_cycle_usdc: maxCycleUsdc,
+              cycle_duration_seconds: cycleDuration,
+              current_cycle_spent_usdc: 0,
+              valid_until_timestamp: validUntil,
+              public_key_hex: explicitPubKey.trim() as `0x${string}`,
+              is_active: true,
+            });
+          }
         }
       }
 

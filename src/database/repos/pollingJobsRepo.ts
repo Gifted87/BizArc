@@ -55,7 +55,16 @@ export class PollingJobsRepo {
     return res.rows;
   }
 
-  public static async markJobRunning(jobId: string): Promise<void> {
+  public static async markJobRunning(jobId: string, companyId?: string): Promise<void> {
+    if (companyId) {
+      const text = `
+        UPDATE external_app_polling_jobs
+        SET status = 'RUNNING', updated_at = NOW()
+        WHERE job_id = $1 AND company_id = $2;
+      `;
+      await DbClient.query(text, [jobId, companyId]);
+      return;
+    }
     const text = `
       UPDATE external_app_polling_jobs
       SET status = 'RUNNING', updated_at = NOW()
@@ -67,8 +76,23 @@ export class PollingJobsRepo {
   public static async completeJob(
     jobId: string,
     discoveredCount: number,
-    nextPollAt: Date
+    nextPollAt: Date,
+    companyId?: string
   ): Promise<void> {
+    if (companyId) {
+      const text = `
+        UPDATE external_app_polling_jobs
+        SET status = 'IDLE',
+            last_polled_at = NOW(),
+            next_poll_at = $2,
+            last_discovered_count = $3,
+            last_error = NULL,
+            updated_at = NOW()
+        WHERE job_id = $1 AND company_id = $4;
+      `;
+      await DbClient.query(text, [jobId, nextPollAt, discoveredCount, companyId]);
+      return;
+    }
     const text = `
       UPDATE external_app_polling_jobs
       SET status = 'IDLE',
@@ -85,8 +109,22 @@ export class PollingJobsRepo {
   public static async failJob(
     jobId: string,
     errorMessage: string,
-    nextPollAt: Date
+    nextPollAt: Date,
+    companyId?: string
   ): Promise<void> {
+    if (companyId) {
+      const text = `
+        UPDATE external_app_polling_jobs
+        SET status = 'FAILED',
+            last_polled_at = NOW(),
+            next_poll_at = $2,
+            last_error = $3,
+            updated_at = NOW()
+        WHERE job_id = $1 AND company_id = $4;
+      `;
+      await DbClient.query(text, [jobId, nextPollAt, errorMessage, companyId]);
+      return;
+    }
     const text = `
       UPDATE external_app_polling_jobs
       SET status = 'FAILED',

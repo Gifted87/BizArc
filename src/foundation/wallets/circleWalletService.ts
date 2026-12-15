@@ -1,4 +1,4 @@
-import circleWalletsPkg from "@circle-fin/developer-controlled-wallets";
+import * as circleWalletsPkg from "@circle-fin/developer-controlled-wallets";
 const { initiateDeveloperControlledWalletsClient } = (circleWalletsPkg as any).default ?? circleWalletsPkg;
 import { WalletExecutionRequest, WalletExecutionResult } from "./types.js";
 
@@ -31,6 +31,68 @@ export class CircleWalletService {
 
   public isConfigured(): boolean {
     return this.client !== null;
+  }
+
+  /**
+   * Provisions a real Circle Developer-Controlled Wallet on Arc (or specified blockchain).
+   * Auto-creates a wallet set if CIRCLE_WALLET_SET_ID is not yet populated.
+   */
+  public async createWallet(params?: {
+    name?: string;
+    refId?: string;
+    blockchain?: string;
+  }): Promise<{
+    walletId: string;
+    address: `0x${string}`;
+    blockchain: string;
+    walletSetId: string;
+  }> {
+    if (!this.client) {
+      throw new Error(
+        "CIRCLE_NOT_CONFIGURED: Configure CIRCLE_API_KEY and CIRCLE_ENTITY_SECRET to auto-provision Circle Programmable Wallets."
+      );
+    }
+
+    let targetWalletSetId = this.walletSetId;
+    if (!targetWalletSetId) {
+      const wsRes = await this.client.createWalletSet({
+        name: params?.name ? `${params.name} Wallet Set` : "BizArc Treasury Wallet Set",
+      });
+      targetWalletSetId = wsRes.data?.walletSet?.id;
+      if (!targetWalletSetId) {
+        throw new Error("CIRCLE_WALLET_SET_FAILED: Circle API did not return a walletSet ID.");
+      }
+      this.walletSetId = targetWalletSetId;
+    }
+
+    const blockchain = params?.blockchain || process.env.CIRCLE_BLOCKCHAIN || "ARC-TESTNET";
+    const walletRes = await this.client.createWallets({
+      blockchains: [blockchain as any],
+      count: 1,
+      walletSetId: targetWalletSetId,
+      ...(params?.name || params?.refId
+        ? {
+            metadata: [
+              {
+                name: params.name,
+                refId: params.refId,
+              },
+            ],
+          }
+        : {}),
+    });
+
+    const created = walletRes.data?.wallets?.[0];
+    if (!created?.id || !created?.address) {
+      throw new Error("CIRCLE_WALLET_CREATION_FAILED: Circle API did not return a created wallet address.");
+    }
+
+    return {
+      walletId: created.id,
+      address: created.address as `0x${string}`,
+      blockchain: created.blockchain || blockchain,
+      walletSetId: created.walletSetId || targetWalletSetId,
+    };
   }
 
   /**

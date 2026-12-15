@@ -1,4 +1,6 @@
 import { useState, type ReactNode } from "react";
+import { useSignTypedData } from "wagmi";
+import { treasuryApi } from "./api/treasuryApi";
 import {
   Badge,
   Banner,
@@ -337,6 +339,7 @@ export function SprCard({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string>();
   const [approvedSig, setApprovedSig] = useState<string>();
+  const { signTypedDataAsync } = useSignTypedData();
 
   const run = async (d: SprDecision) => {
     setBusy(true);
@@ -344,45 +347,49 @@ export function SprCard({
     try {
       if (d.decision === "APPROVE") {
         let signature = d.adminSignature;
-        // Request cryptographic EIP-712 signature from user's connected Web3 wallet
-        if (!signature && typeof window !== "undefined" && (window as any).ethereum) {
-          try {
-            const accounts = await (window as any).ethereum.request({ method: "eth_requestAccounts" });
-            const from = accounts[0];
-            const domain = {
-              name: "BizArc Autonomous Treasury",
-              version: "1",
-              chainId: 5042,
-              verifyingContract: "0x5555555555555555555555555555555555555555",
-            };
-            const types = {
-              EIP712Domain: [
-                { name: "name", type: "string" },
-                { name: "version", type: "string" },
-                { name: "chainId", type: "uint256" },
-                { name: "verifyingContract", type: "address" },
-              ],
-              PermissionDecision: [
-                { name: "requestId", type: "string" },
-                { name: "actionType", type: "string" },
-                { name: "amountUsdc", type: "string" },
-                { name: "decision", type: "string" },
-              ],
-            };
-            const message = {
-              requestId: r.requestId,
-              actionType: r.action,
-              amountUsdc: r.amountUsdc,
-              decision: "APPROVE",
-            };
-            const msgParams = JSON.stringify({ types, domain, primaryType: "PermissionDecision", message });
-            signature = await (window as any).ethereum.request({
-              method: "eth_signTypedData_v4",
-              params: [from, msgParams],
-            });
-          } catch (ethErr: any) {
-            throw new Error(`Web3 wallet signing failed: ${ethErr.message}`);
+        if (!signature) {
+          const payloadRes = await treasuryApi.getSprSigningPayload(r.requestId);
+          if (!payloadRes.success) {
+            throw new Error(payloadRes.error || "Failed to fetch EIP-712 signing payload");
           }
+
+          const typedDataSource = payloadRes.typedData ?? payloadRes.data?.typedData ?? payloadRes;
+          const { domain, types, primaryType, message } = typedDataSource ?? {};
+          if (!domain || !types || !primaryType || !message) {
+            throw new Error("Invalid EIP-712 signing payload returned by server");
+          }
+
+          const { EIP712Domain: _ignoredDomainType, ...filteredTypes } = types as Record<
+            string,
+            Array<{ name: string; type: string }>
+          >;
+
+          const normalizedDomain = {
+            ...domain,
+            ...(domain.chainId !== undefined ? { chainId: Number(domain.chainId) } : {}),
+          };
+
+          const normalizedMessage: Record<string, unknown> = { ...message };
+          const primaryFields = Array.isArray(filteredTypes[primaryType])
+            ? filteredTypes[primaryType]
+            : [];
+          for (const field of primaryFields) {
+            const val = normalizedMessage[field.name];
+            if (
+              /^(u?int)(\d+)?$/.test(field.type) &&
+              (typeof val === "string" || typeof val === "number") &&
+              /^-?\d+$/.test(String(val))
+            ) {
+              normalizedMessage[field.name] = BigInt(val);
+            }
+          }
+
+          signature = await signTypedDataAsync({
+            domain: normalizedDomain,
+            types: filteredTypes,
+            primaryType,
+            message: normalizedMessage,
+          });
         }
         setApprovedSig(signature);
         await onDecide({ decision: "APPROVE", adminSignature: signature });

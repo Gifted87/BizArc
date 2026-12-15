@@ -17,8 +17,10 @@ export type FundingRail =
 
 export interface AccountFundingOptionsResult {
   accountId: string;
+  accountName: string;
   accountRole: string;
   accountWalletAddress: string;
+  walletCustodyType: "CIRCLE_PROGRAMMABLE_WALLET" | "CONNECTED_OR_EXTERNAL_WALLET";
   fiatOptions: {
     cardOnramp: {
       available: boolean;
@@ -31,24 +33,27 @@ export interface AccountFundingOptionsResult {
       available: boolean;
       beneficiaryName: string;
       bankName: string;
-      routingNumber: string;
-      accountNumber: string;
+      routingNumber: string | null;
+      accountNumber: string | null;
       trackingMemo: string;
       settlementSpeed: string;
+      configurationNotice?: string;
     };
     ach: {
       available: boolean;
-      routingNumber: string;
-      accountNumber: string;
+      routingNumber: string | null;
+      accountNumber: string | null;
       trackingMemo: string;
       settlementSpeed: string;
+      configurationNotice?: string;
     };
     sepa: {
       available: boolean;
-      iban: string;
-      swiftBic: string;
+      iban: string | null;
+      swiftBic: string | null;
       trackingMemo: string;
       settlementSpeed: string;
+      configurationNotice?: string;
     };
   };
   cryptoOptions: {
@@ -151,52 +156,77 @@ export class AccountFundingService {
     const accountRole = account?.role || "OPERATING";
     const trackingMemo = `BIZARC-MINT-${accountId.toUpperCase()}-${targetAddress.slice(2, 8).toUpperCase()}`;
 
-    const fedwireRouting = process.env.CIRCLE_MINT_FEDWIRE_ROUTING || "CONFIGURED_IN_PORTAL";
-    const fedwireAccount = process.env.CIRCLE_MINT_FEDWIRE_ACCOUNT || "CONFIGURED_IN_PORTAL";
-    const sepaIban = process.env.CIRCLE_MINT_SEPA_IBAN || "CONFIGURED_IN_PORTAL";
-    const sepaSwift = process.env.CIRCLE_MINT_SEPA_SWIFT || "CONFIGURED_IN_PORTAL";
+    const fedwireRouting = process.env.CIRCLE_MINT_FEDWIRE_ROUTING?.trim() || null;
+    const fedwireAccount = process.env.CIRCLE_MINT_FEDWIRE_ACCOUNT?.trim() || null;
+    const sepaIban = process.env.CIRCLE_MINT_SEPA_IBAN?.trim() || null;
+    const sepaSwift = process.env.CIRCLE_MINT_SEPA_SWIFT?.trim() || null;
+    const arcChainId = Number(process.env.ARC_CHAIN_ID || 5042002);
+    const arcChainName = process.env.ARC_NETWORK || "Arc Testnet";
+    const isCircleCustody = Boolean(account.account_declared_policies?.circleWalletId);
 
     return {
       accountId,
+      accountName: account.name,
       accountRole,
       accountWalletAddress: targetAddress,
+      walletCustodyType: isCircleCustody
+        ? "CIRCLE_PROGRAMMABLE_WALLET"
+        : "CONNECTED_OR_EXTERNAL_WALLET",
       fiatOptions: {
         cardOnramp: {
-          available: true,
-          description: "Instant debit/credit card or Apple Pay funding directly into account balance.",
+          available: Boolean(process.env.CIRCLE_API_KEY),
+          description: "Instant debit/credit card or Apple Pay funding directly into this account balance.",
           supportedCurrencies: ["USD", "EUR", "GBP", "CAD"],
           settlementSpeed: "Instant (< 2 minutes)",
           maxAmountUsdc: 10000,
         },
         fedwire: {
-          available: fedwireAccount !== "CONFIGURED_IN_PORTAL",
+          available: Boolean(fedwireRouting && fedwireAccount),
           beneficiaryName: process.env.CIRCLE_MINT_BENEFICIARY_NAME || "Circle Internet Financial LLC",
           bankName: process.env.CIRCLE_MINT_BANK_NAME || "Bank of New York Mellon",
           routingNumber: fedwireRouting,
           accountNumber: fedwireAccount,
           trackingMemo,
           settlementSpeed: "Same-Day (during Fedwire banking hours)",
+          ...(fedwireRouting && fedwireAccount
+            ? {}
+            : {
+                configurationNotice:
+                  "Set CIRCLE_MINT_FEDWIRE_ROUTING and CIRCLE_MINT_FEDWIRE_ACCOUNT on the server to display domestic wire coordinates.",
+              }),
         },
         ach: {
-          available: fedwireAccount !== "CONFIGURED_IN_PORTAL",
+          available: Boolean(fedwireRouting && fedwireAccount),
           routingNumber: fedwireRouting,
           accountNumber: fedwireAccount,
           trackingMemo,
           settlementSpeed: "1-2 Business Days",
+          ...(fedwireRouting && fedwireAccount
+            ? {}
+            : {
+                configurationNotice:
+                  "Set CIRCLE_MINT_FEDWIRE_ROUTING and CIRCLE_MINT_FEDWIRE_ACCOUNT on the server to enable ACH funding instructions.",
+              }),
         },
         sepa: {
-          available: sepaIban !== "CONFIGURED_IN_PORTAL",
+          available: Boolean(sepaIban && sepaSwift),
           iban: sepaIban,
           swiftBic: sepaSwift,
           trackingMemo,
           settlementSpeed: "SEPA Instant (< 30 seconds) / Next Business Day",
+          ...(sepaIban && sepaSwift
+            ? {}
+            : {
+                configurationNotice:
+                  "Set CIRCLE_MINT_SEPA_IBAN and CIRCLE_MINT_SEPA_SWIFT on the server to enable EUR SEPA instructions.",
+              }),
         },
       },
       cryptoOptions: {
         arcNative: {
           available: true,
-          chain: "Arc L1",
-          chainId: 5042,
+          chain: arcChainName,
+          chainId: arcChainId,
           token: "USDC (Native Gas)",
           depositAddress: targetAddress,
           settlementSpeed: "Sub-second (< 500ms)",
@@ -248,12 +278,10 @@ export class AccountFundingService {
     if (params.method === "FIAT_CARD_ONRAMP") {
       cliCommandVerbatim = `circle wallet fund --address ${targetAddress} --chain ARC --amount ${params.amountUsdc.toFixed(2)} --token usdc --method fiat --open`;
 
-      // Call Circle Checkout Sessions API if configured
       // Call Circle Payment Intents API if configured
       if (process.env.CIRCLE_API_KEY) {
         try {
           const circleBaseUrl = process.env.CIRCLE_API_BASE_URL || "https://api-sandbox.circle.com";
-          const res = await fetch(`${circleBaseUrl}/v1/businessAccount/wallets/addresses/recipient`, {
           const res = await fetch(`${circleBaseUrl}/v1/paymentIntents`, {
             method: "POST",
             headers: {
@@ -262,26 +290,20 @@ export class AccountFundingService {
             },
             body: JSON.stringify({
               idempotencyKey: sessionId,
-              address: targetAddress,
-              chain: "ARC",
               amount: { amount: params.amountUsdc.toFixed(2), currency: "USD" },
               settlementCurrency: "USD",
               paymentMethods: [{ type: "card" }],
             }),
           });
           const data: any = await res.json();
-          if (data?.data?.checkoutUrl) {
-            checkoutUrl = data.data.checkoutUrl;
           if (data?.data?.clientSecret || data?.data?.id) {
             checkoutUrl = data.data.paymentIntentUrl || data.data.checkoutUrl || `${circleBaseUrl}/v1/paymentIntents/${data.data.id}`;
           }
         } catch (err: any) {
-          console.warn("[AccountFundingService] Circle checkout API request notice:", err.message);
           console.warn("[AccountFundingService] Circle payment intent notice:", err.message);
         }
       }
 
-      if (!checkoutUrl) {
       if (!checkoutUrl && (process.env.NODE_ENV === "test" && process.env.ENABLE_MOCKS === "true")) {
         checkoutUrl = `https://checkout.circle.com/onramp?session=${sessionId}&address=${targetAddress}&chain=ARC&amount=${params.amountUsdc}&email=${encodeURIComponent(params.userEmail || "")}`;
       }

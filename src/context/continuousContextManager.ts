@@ -52,8 +52,14 @@ export class ContinuousContextManager {
     // Check if background compaction is warranted
     const uncompactedCount = await this.getUncompactedCount(event.sessionId);
     if (uncompactedCount >= this.compactionThreshold) {
+      const eventCompanyId =
+        typeof event.metadata?.companyId === "string" && event.metadata.companyId.trim()
+          ? event.metadata.companyId.trim()
+          : typeof event.metadata?.company_id === "string" && event.metadata.company_id.trim()
+          ? event.metadata.company_id.trim()
+          : undefined;
       // Trigger rolling compaction asynchronously
-      await this.performDualStreamCompaction(event.sessionId);
+      await this.performDualStreamCompaction(event.sessionId, eventCompanyId);
     }
 
     return eventSeq;
@@ -105,11 +111,60 @@ export class ContinuousContextManager {
   }
 
   /**
+   * Resolves the owning tenant (companyId) for a session from explicit arg, event metadata,
+   * or swarm_sessions, defaulting to 'default_org' only when omitted in standalone CLI/test runs.
+   */
+  private async resolveCompanyIdForSession(
+    sessionId: string,
+    explicitCompanyId?: string,
+    events?: ContextEvent[]
+  ): Promise<string> {
+    if (explicitCompanyId !== undefined) {
+      const trimmed = explicitCompanyId.trim();
+      if (!trimmed) {
+        throw new Error("companyId must be a non-empty string when provided.");
+      }
+      return trimmed;
+    }
+
+    if (events) {
+      for (const ev of events) {
+        const metaCid = ev.metadata?.companyId ?? ev.metadata?.company_id;
+        if (typeof metaCid === "string" && metaCid.trim().length > 0) {
+          return metaCid.trim();
+        }
+      }
+    }
+
+    try {
+      const res = await DbClient.query<{ company_id: string }>(
+        `SELECT COALESCE(metadata->>'companyId', metadata->>'company_id') AS company_id
+         FROM agent_continuous_context
+         WHERE session_id = $1
+           AND (metadata ? 'companyId' OR metadata ? 'company_id')
+         ORDER BY event_seq DESC
+         LIMIT 1;`,
+        [sessionId]
+      );
+      if (res.rows.length > 0 && typeof res.rows[0].company_id === "string" && res.rows[0].company_id.trim()) {
+        return res.rows[0].company_id.trim();
+      }
+    } catch {
+      // swarm_sessions may not exist in standalone CLI/test runs
+    }
+
+    return "default_org";
+  }
+
+  /**
    * Performs Dual-Stream Rolling Compaction:
    * Stream A: Narrative Strategic Synthesis
    * Stream B: Invariable Deterministic Financial Anchors (6-decimal figures & hashes)
    */
-  public async performDualStreamCompaction(sessionId: string): Promise<CompactionEpisode | null> {
+  public async performDualStreamCompaction(
+    sessionId: string,
+    companyId?: string
+  ): Promise<CompactionEpisode | null> {
     const uncompactedRes = await DbClient.query(
       `SELECT id, session_id, event_seq, agent_id, agent_name, event_type, role, content, 
               tool_calls, tool_call_id, metadata
@@ -122,6 +177,11 @@ export class ContinuousContextManager {
     if (uncompactedRes.rows.length === 0) return null;
 
     const eventsToCompact: ContextEvent[] = uncompactedRes.rows.map(this.mapRowToContextEvent);
+    const resolvedCompanyId = await this.resolveCompanyIdForSession(
+      sessionId,
+      companyId,
+      eventsToCompact
+    );
     const startSeq = eventsToCompact[0].eventSeq || 1;
     const endSeq = eventsToCompact[eventsToCompact.length - 1].eventSeq || startSeq;
 
@@ -138,37 +198,62 @@ export class ContinuousContextManager {
     const narrativeSummary = await this.synthesizeNarrative(eventsToCompact);
 
     // Stream B: Deterministic Financial Anchors (Strict 6-decimal & hashes)
-    const deterministicAnchors = await this.extractDeterministicAnchors(eventsToCompact);
+    const deterministicAnchors = await this.extractDeterministicAnchors(
+      eventsToCompact,
+      resolvedCompanyId
+    );
 
     // Embed episode into Vector Store for long-term semantic retrieval (Tier 3)
     const episodeContent = `EPISODE #${nextEpisodeIndex} SUMMARY: ${narrativeSummary}\nFINANCIAL STATE: Liquid=${deterministicAnchors.liquidCashUsdc} USDC, Invested=${deterministicAnchors.investedYieldUsdc} USDC, SafeToInvest=${deterministicAnchors.safeToInvestUsdc} USDC.`;
     const embedding = await this.llmEngine.embedText(episodeContent);
-    const embeddingSql = `[${embedding.join(",")}]`;
+    const usePgvector = await this.vectorMemory.isPgvectorAvailable();
 
-    // Insert Compaction Episode
-    const episodeRes = await DbClient.query(
-      `INSERT INTO agent_context_compaction_episodes
-        (session_id, episode_index, start_seq, end_seq, narrative_summary, deterministic_anchors, embedding)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::vector)
-       RETURNING id, created_at;`,
-      [
-        sessionId,
-        nextEpisodeIndex,
-        startSeq,
-        endSeq,
-        narrativeSummary,
-        JSON.stringify(deterministicAnchors),
-        embeddingSql,
-      ]
-    );
+    // Insert Compaction Episode (use pgvector column when available, JSONB fallback otherwise)
+    let episodeRes;
+    if (usePgvector) {
+      const embeddingSql = `[${embedding.join(",")}]`;
+      episodeRes = await DbClient.query(
+        `INSERT INTO agent_context_compaction_episodes
+          (session_id, episode_index, start_seq, end_seq, narrative_summary, deterministic_anchors, embedding)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::vector)
+         RETURNING id, created_at;`,
+        [
+          sessionId,
+          nextEpisodeIndex,
+          startSeq,
+          endSeq,
+          narrativeSummary,
+          JSON.stringify(deterministicAnchors),
+          embeddingSql,
+        ]
+      );
+    } else {
+      episodeRes = await DbClient.query(
+        `INSERT INTO agent_context_compaction_episodes
+          (session_id, episode_index, start_seq, end_seq, narrative_summary, deterministic_anchors, embedding_json)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+         RETURNING id, created_at;`,
+        [
+          sessionId,
+          nextEpisodeIndex,
+          startSeq,
+          endSeq,
+          narrativeSummary,
+          JSON.stringify(deterministicAnchors),
+          JSON.stringify(embedding),
+        ]
+      );
+    }
 
-    // Ingest into Enterprise Vector Memory collection 'episodic_memory'
+    // Ingest into Enterprise Vector Memory collection 'episodic_memory' scoped to tenant
     await this.vectorMemory.ingestDocument({
+      companyId: resolvedCompanyId,
       collection: "episodic_memory",
       documentId: `EPISODE-${sessionId}-${nextEpisodeIndex}`,
       title: `Compacted Episode #${nextEpisodeIndex} (Seq ${startSeq}-${endSeq})`,
       content: episodeContent,
       metadata: {
+        companyId: resolvedCompanyId,
         sessionId,
         episodeIndex: nextEpisodeIndex,
         startSeq,
@@ -205,13 +290,17 @@ export class ContinuousContextManager {
     agentId: number,
     agentName: string,
     systemInstruction: string,
-    currentTask: string
+    currentTask: string,
+    companyId?: string
   ): Promise<AssembledAgentContext> {
-    // 1. Semantic Memory Retrieval (Tier 3)
+    const resolvedCompanyId = await this.resolveCompanyIdForSession(sessionId, companyId);
+
+    // 1. Semantic Memory Retrieval (Tier 3) — strictly scoped to tenant
     const memoryResults = await this.vectorMemory.queryRelevantMemory(
       currentTask,
       ["company_bylaws", "msas", "erp_pos", "episodic_memory"],
-      4
+      4,
+      resolvedCompanyId
     );
     const relevantMemorySnippets = memoryResults.map(
       (m) => `[Source: ${m.collection} | ${m.title}]: ${m.content.trim()}`
@@ -318,15 +407,20 @@ ${relevantMemorySnippets.join("\n\n")}`;
   }
 
   private async extractDeterministicAnchors(
-    events: ContextEvent[]
+    events: ContextEvent[],
+    companyId: string = "default_org"
   ): Promise<DeterministicFinancialAnchors> {
-    // Read current state from dynamic records and database
+    // Read current state from dynamic records and database scoped to tenant
     const stiRes = await DbClient.query(
-      `SELECT liquid_cash_usdc, invested_yield_usdc, available_balance_usdc, 
-              target_reserve_usdc, safe_to_invest_usdc
-       FROM dynamic_safe_to_invest
-       ORDER BY record_id DESC
-       LIMIT 1;`
+      `SELECT d.liquid_cash_usdc, d.invested_yield_usdc, d.available_balance_usdc,
+              d.target_reserve_usdc, d.safe_to_invest_usdc
+       FROM dynamic_safe_to_invest d
+       LEFT JOIN treasury_accounts a ON a.account_id = d.account_id
+       WHERE a.company_id = $1
+          OR ($1 = 'default_org' AND d.account_id IS NULL)
+       ORDER BY d.record_id DESC
+       LIMIT 1;`,
+      [companyId]
     );
 
     let liquid = "100000.000000";
@@ -351,13 +445,14 @@ ${relevantMemorySnippets.join("\n\n")}`;
       safeToInvest = formatExact6(r.safe_to_invest_usdc);
     }
 
-    // Read active liabilities
+    // Read active liabilities scoped to tenant
     const liaRes = await DbClient.query(
       `SELECT liability_id, vendor_id, amount_usdc, due_date
        FROM account_liabilities
-       WHERE status IN ('SCHEDULED', 'AWAITING_APPROVAL')
+       WHERE company_id = $1 AND status IN ('SCHEDULED', 'AWAITING_APPROVAL')
        ORDER BY due_date ASC
-       LIMIT 10;`
+       LIMIT 10;`,
+      [companyId]
     );
 
     const pendingLiabilities = liaRes.rows.map((r: any) => ({

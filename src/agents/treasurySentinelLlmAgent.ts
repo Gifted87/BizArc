@@ -52,6 +52,7 @@ Your primary mandate is liquidity orchestration and capital efficiency:
       amountUsdc: number;
       currentLiquidBalanceUsdc: number;
       origin: string;
+      companyId?: string;
     }
   ) {
     const task = `Evaluate Parallel Tripartite Balance ($B_E = B_L + B_Y$) and recalculate Dynamic Safe-to-Invest (Record 2) for account ${event.accountId} following balance mutation event from ${event.origin} (${event.amountUsdc} USDC). Assess upcoming liabilities and reserve floors according to defined investment rules. If Safe-to-Invest indicates surplus capital, formulate reason-bearing intent, obtain clearance code from PolicyComplianceAgent (#104), and execute tool 'sweep_excess_liquidity' to USYC Yield Vault on Arc L1. If deficit exists, formulate intent and execute tool 'recall_invested_liquidity'. If intra-account rebalancing is required, invoke 'transfer_account_liquidity'.`;
@@ -62,22 +63,42 @@ Your primary mandate is liquidity orchestration and capital efficiency:
    * Autonomous LLM Liquidity Evaluation & Surplus Sweeping.
    * Runs the ReAct deliberation loop through the model-agnostic LLM engine.
    */
-  public async evaluateLiquidityAndSweep(sessionId: string, accountId: string, customAmount?: string) {
+  public async evaluateLiquidityAndSweep(
+    sessionId: string,
+    accountId: string,
+    customAmount?: string,
+    companyId?: string
+  ) {
     const task = customAmount
       ? `Assess Parallel Tripartite Balance and Dynamic Safe-to-Invest for account ${accountId}. Execute autonomous sweep of ${customAmount} USDC into USYC Yield Vault on Arc L1 with compliance clearance.`
       : `Assess Parallel Tripartite Balance and calculate Dynamic Safe-to-Invest for account ${accountId}. If Safe-to-Invest indicates surplus capital, execute autonomous sweep to USYC Yield Vault on Arc L1 with compliance clearance.`;
-    return this.executeTask(sessionId, task, { accountId, customAmount, proposedAction: "AUTONOMOUS_SWEEP" });
+    return this.executeTask(sessionId, task, {
+      accountId,
+      customAmount,
+      ...(companyId ? { companyId } : {}),
+      proposedAction: "AUTONOMOUS_SWEEP",
+    });
   }
 
   /**
    * Autonomous LLM Liquidity Evaluation & Deficit Recalling.
    * Runs the ReAct deliberation loop through the model-agnostic LLM engine.
    */
-  public async evaluateLiquidityAndRecall(sessionId: string, accountId: string, customAmount?: string) {
+  public async evaluateLiquidityAndRecall(
+    sessionId: string,
+    accountId: string,
+    customAmount?: string,
+    companyId?: string
+  ) {
     const task = customAmount
       ? `Assess Parallel Tripartite Balance and Dynamic Safe-to-Invest for account ${accountId}. Liquidity deficit detected: execute autonomous emergency recall of ${customAmount} USDC from USYC Yield Vault back to operating pool.`
       : `Assess Parallel Tripartite Balance and calculate Dynamic Safe-to-Invest for account ${accountId}. If Safe-to-Invest indicates RECALL_REQUIRED, execute autonomous emergency recall of USYC shares to restore operating reserve floor.`;
-    return this.executeTask(sessionId, task, { accountId, customAmount, proposedAction: "AUTONOMOUS_RECALL" });
+    return this.executeTask(sessionId, task, {
+      accountId,
+      customAmount,
+      ...(companyId ? { companyId } : {}),
+      proposedAction: "AUTONOMOUS_RECALL",
+    });
   }
 }
 

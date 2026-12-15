@@ -21,11 +21,11 @@ export class VendorMasterRepo {
         last_verified_at, change_lock
       ) VALUES ($1, $2, $3, $4, $5, $6, $7)
       ON CONFLICT (vendor_id) DO UPDATE SET
-        company_id = EXCLUDED.company_id,
         name = EXCLUDED.name,
         verified_payout_address = COALESCE(EXCLUDED.verified_payout_address, vendor_master_registry.verified_payout_address),
         verified_by_admin = EXCLUDED.verified_by_admin,
         last_verified_at = EXCLUDED.last_verified_at
+      WHERE vendor_master_registry.company_id = EXCLUDED.company_id
       RETURNING *;
     `;
     const addressVal = vendor.verified_payout_address
@@ -42,6 +42,13 @@ export class VendorMasterRepo {
     ];
 
     const result = await DbClient.query<VendorMasterRecord>(text, values);
+    if (result.rows.length === 0) {
+      const err = new Error(
+        `Tenant conflict: vendor ${vendor.vendor_id} belongs to another organization.`
+      );
+      (err as any).statusCode = 409;
+      throw err;
+    }
     return result.rows[0];
   }
 
@@ -110,8 +117,9 @@ export class VendorMasterRepo {
     newAddress: `0x${string}`;
     adminId: string;
     forceOverride?: boolean;
+    companyId?: string;
   }): Promise<{ success: boolean; error?: string }> {
-    const current = await this.getVendorById(params.vendorId);
+    const current = await this.getVendorById(params.vendorId, params.companyId);
     if (!current) {
       return { success: false, error: `Vendor ${params.vendorId} not found in master registry.` };
     }
@@ -123,23 +131,48 @@ export class VendorMasterRepo {
       };
     }
 
-    const text = `
-      UPDATE vendor_master_registry
-      SET verified_payout_address = $1,
-          verified_by_admin = $2,
-          last_verified_at = NOW()
-      WHERE vendor_id = $3;
-    `;
-    await DbClient.query(text, [
-      params.newAddress.toLowerCase(),
-      params.adminId,
-      params.vendorId,
-    ]);
+    if (params.companyId) {
+      const text = `
+        UPDATE vendor_master_registry
+        SET verified_payout_address = $1,
+            verified_by_admin = $2,
+            last_verified_at = NOW()
+        WHERE vendor_id = $3 AND company_id = $4;
+      `;
+      await DbClient.query(text, [
+        params.newAddress.toLowerCase(),
+        params.adminId,
+        params.vendorId,
+        params.companyId,
+      ]);
+    } else {
+      const text = `
+        UPDATE vendor_master_registry
+        SET verified_payout_address = $1,
+            verified_by_admin = $2,
+            last_verified_at = NOW()
+        WHERE vendor_id = $3;
+      `;
+      await DbClient.query(text, [
+        params.newAddress.toLowerCase(),
+        params.adminId,
+        params.vendorId,
+      ]);
+    }
 
     return { success: true };
   }
 
-  public static async setChangeLock(vendorId: string, locked: boolean): Promise<void> {
+  public static async setChangeLock(
+    vendorId: string,
+    locked: boolean,
+    companyId?: string
+  ): Promise<void> {
+    if (companyId) {
+      const text = `UPDATE vendor_master_registry SET change_lock = $1 WHERE vendor_id = $2 AND company_id = $3;`;
+      await DbClient.query(text, [locked, vendorId, companyId]);
+      return;
+    }
     const text = `UPDATE vendor_master_registry SET change_lock = $1 WHERE vendor_id = $2;`;
     await DbClient.query(text, [locked, vendorId]);
   }
