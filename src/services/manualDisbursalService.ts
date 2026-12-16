@@ -11,6 +11,7 @@ import { VendorMasterRepo } from "../database/repos/vendorMasterRepo.js";
 import { MasterJournalRepo } from "../database/repos/masterJournalRepo.js";
 import { AuditLogRepo } from "../database/repos/auditLogRepo.js";
 import { DynamicRecordsService } from "../records/dynamicRecordsService.js";
+import type { TokenSwapService } from "./tokenSwapService.js";
 
 export interface ManualPaymentFiatDetails {
   subMethod?: FiatSubMethodType;
@@ -91,6 +92,7 @@ export class ManualDisbursalService {
 
   constructor(options?: {
     paymentRouter?: UniversalPaymentRouter;
+    tokenSwapService?: TokenSwapService;
     dynamicRecords?: DynamicRecordsService;
   }) {
     this.paymentRouter = options?.paymentRouter ?? new UniversalPaymentRouter();
@@ -213,7 +215,7 @@ export class ManualDisbursalService {
       success: result.success,
       intentId,
       rail: activeRail,
-      subMethod: result.subMethod || subMethod,
+      subMethod: result.subMethod,
       status: result.status,
       amountUsdc: params.amountUsdc,
       sourceAccountId: params.sourceAccountId,

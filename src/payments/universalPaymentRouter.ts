@@ -233,7 +233,7 @@ export class UniversalPaymentRouter {
     // Legacy rail preferences are retained as data only and never select an executor.
     const activeRail: PaymentRailType = "CIRCLE_DEVELOPER_CONTROLLED";
 
-    if (!vendorRecord && (intent.payoutAddress || intent.serviceUrl || intent.beneficiaryBank)) {
+    if (!vendorRecord && intent.payoutAddress) {
       vendorRecord = await VendorMasterRepo.registerVendor({
         vendor_id: intent.vendorId,
         name: intent.vendorName,
@@ -244,10 +244,8 @@ export class UniversalPaymentRouter {
       });
     }
 
-    // 3A. Verify EVM payout address (only for crypto rails where payoutAddress is required)
+    // Verify the Circle payout address against the locked vendor record.
     if (
-      activeRail !== "FIAT_PAYOUT" &&
-      activeRail !== "FIAT_OFFRAMP" &&
       vendorRecord &&
       intent.payoutAddress &&
       intent.payoutAddress.startsWith("0x") &&
@@ -266,29 +264,10 @@ export class UniversalPaymentRouter {
       };
     }
 
-    // 3B. Verify x402 endpoint URL
-    if (
-      vendorRecord &&
-      intent.serviceUrl &&
-      (vendorRecord as any).payment_endpoint_url &&
-      intent.serviceUrl.toLowerCase() !== (vendorRecord as any).payment_endpoint_url.toLowerCase()
-    ) {
-      return {
-        intentId: intent.intentId,
-        rail: overrideRail || "GATEWAY_X402",
-        success: false,
-        status: "REJECTED_BY_POLICY",
-        totalAmountUsdc: intent.amountUsdc,
-        allocations: allocationResult.allocations,
-        executionTimestamp: new Date().toISOString(),
-        error: `PAYEE SUBSTITUTION DETECTED (Rule 3): Claimed endpoint ${intent.serviceUrl} does not match immutable Vendor Master endpoint ${(vendorRecord as any).payment_endpoint_url}!`,
-      };
-    }
-
     // ─────────────────────────────────────────────────────────────────────────────
     // INVARIANT 4: THREE-WAY MATCH VERIFICATION (Rule 2 - Invoices on Rails 1, 2, 3, 5)
     // ─────────────────────────────────────────────────────────────────────────────
-    if (activeRail !== "GATEWAY_X402" && intent.requireThreeWayMatch) {
+    if (intent.requireThreeWayMatch) {
       if (!intent.poReference) {
         return {
           intentId: intent.intentId,
