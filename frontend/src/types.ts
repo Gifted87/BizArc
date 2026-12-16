@@ -61,6 +61,7 @@ export type SprActionType =
   | "HIGH_VALUE_SWEEP_EXEMPTION";
 
 export type PaymentRail =
+  | "CIRCLE_DEVELOPER_CONTROLLED"
   | "DISBURSAL_VAULT"
   | "MODULAR_SESSION_KEY"
   | "ERC3009_AUTHORIZATION"

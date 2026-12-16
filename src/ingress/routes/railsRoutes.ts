@@ -460,6 +460,21 @@ export const railsRoutes: DomainRouter = async (ctx: RouteContext): Promise<bool
     return false;
   }
 
+  // Legacy payment rail endpoints must not bypass the Circle payout router.
+  if (method === "POST" && [
+    "/api/rails/disbursal-vault/execute",
+    "/api/rails/erc3009/submit",
+    "/api/rails/x402/test",
+    "/api/rails/fiat/dispatch",
+  ].includes(pathname)) {
+    sendJson(410, {
+      success: false,
+      error: "OUTBOUND_RAIL_DISABLED",
+      message: "Automatic vendor payouts use the organization's Circle Developer-Controlled Wallet on Arc. Use the unified payment flow.",
+    });
+    return true;
+  }
+
   // --------------------------------------------------------------------------
   // 1. GET /api/rails/summary
   // --------------------------------------------------------------------------

@@ -7,6 +7,7 @@ export interface TreasuryAccountRecord {
   name: string;
   role: AccountRole;
   wallet_address: `0x${string}`;
+  circle_wallet_id?: string | null;
   chain_id: number;
   min_operating_floor_usdc: number;
   safety_buffer_ratio: number;
@@ -51,16 +52,17 @@ export class TreasuryAccountsRepo {
   ): Promise<TreasuryAccountRecord> {
     const text = `
       INSERT INTO treasury_accounts (
-        account_id, company_id, name, role, wallet_address, chain_id,
+        account_id, company_id, name, role, wallet_address, circle_wallet_id, chain_id,
         min_operating_floor_usdc, safety_buffer_ratio, is_active,
         per_tx_cap_usdc, daily_cap_usdc, weekly_cap_usdc, monthly_cap_usdc,
         authorized_categories, max_autonomous_sweep_usdc, exclude_from_waterfall,
         account_declared_policies
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
       ON CONFLICT (account_id) DO UPDATE SET
         name = EXCLUDED.name,
         role = EXCLUDED.role,
         wallet_address = EXCLUDED.wallet_address,
+        circle_wallet_id = EXCLUDED.circle_wallet_id,
         chain_id = EXCLUDED.chain_id,
         min_operating_floor_usdc = EXCLUDED.min_operating_floor_usdc,
         safety_buffer_ratio = EXCLUDED.safety_buffer_ratio,
@@ -82,6 +84,7 @@ export class TreasuryAccountsRepo {
       account.name,
       account.role,
       account.wallet_address.toLowerCase(),
+      account.circle_wallet_id ?? null,
       account.chain_id,
       account.min_operating_floor_usdc,
       account.safety_buffer_ratio,

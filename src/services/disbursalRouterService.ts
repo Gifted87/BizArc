@@ -593,12 +593,15 @@ export class DisbursalRouterService {
 
     // Step 3 (D19): Authoritative Execution across Universal Payment Rails
     const primaryAccountId = qualification.primaryAccountId || qualification.allocations[0].accountId;
+    const primaryAccount = await TreasuryAccountsRepo.getAccountById(primaryAccountId);
+    const companyId = primaryAccount?.company_id || "default_org";
     const numAmount = parseFloat(qualification.totalRequestedUsdc);
 
     const execution = await this.paymentRouter.routeAndExecute({
       intent: {
         intentId: `INTENT_${qualification.invoiceId}_${Date.now()}`,
         primaryAccountId,
+        companyId,
         vendorId: qualification.vendorId,
         vendorName: qualification.vendorId,
         amountUsdc: numAmount,

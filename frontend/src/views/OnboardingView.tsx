@@ -223,7 +223,7 @@ export function OnboardingView() {
     new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10)
   );
   const [libFrequencyCron, setLibFrequencyCron] = useState("0 0 1 * *");
-  const [libRail, setLibRail] = useState<T.PaymentRail>("DISBURSAL_VAULT");
+  const [libRail, setLibRail] = useState<T.PaymentRail>("CIRCLE_DEVELOPER_CONTROLLED");
   const [libSubMethod, setLibSubMethod] = useState<T.FiatSubMethod>("FEDWIRE");
   const [libPayoutAddress, setLibPayoutAddress] = useState("");
   const [libServiceUrl, setLibServiceUrl] = useState("");

@@ -1,5 +1,10 @@
 import type { DomainRouter, RouteContext } from "./types.js";
-import { getRuntimeConfig, updateRuntimeConfig } from "../../llm/llmEngine.js";
+import {
+  getRuntimeConfig,
+  isSimulationAllowedForTenant,
+  LlmSimulationForbiddenError,
+  updateRuntimeConfig,
+} from "../../llm/llmEngine.js";
 import { assertSafeExternalUrl, SsrfBlockedError } from "../../security/ssrfGuard.js";
 
 const BLOCKED_ROLES = new Set(["VIEWER", "AUDITOR", "AUDITOR_VIEWER", ""]);
@@ -48,6 +53,8 @@ export const swarmLlmRoutes: DomainRouter = async (ctx: RouteContext): Promise<b
       success: true,
       live: config.mode === "live",
       simulated: config.mode !== "live",
+      simulationAllowed: config.simulationAllowed,
+      configured: config.configured,
       config,
     });
     return true;
@@ -138,21 +145,56 @@ export const swarmLlmRoutes: DomainRouter = async (ctx: RouteContext): Promise<b
       }
     }
 
-    const config = updateRuntimeConfig(
-      {
-        mode: normalizedMode,
-        provider: body.provider as string | undefined,
-        model: body.model as string | undefined,
-        baseUrl: body.baseUrl as string | undefined,
-        apiKey: body.apiKey as string | undefined,
-      },
-      tenantId
-    );
+    const wantsSimulation =
+      normalizedMode === "simulated" ||
+      normalizedMode === "simulation" ||
+      (typeof body.provider === "string" && body.provider.trim().toLowerCase() === "simulation");
+
+    if (wantsSimulation && !isSimulationAllowedForTenant(tenantId)) {
+      sendJson(403, {
+        success: false,
+        error: "LLM_SIMULATION_FORBIDDEN",
+        message:
+          "Simulated LLM mode is restricted strictly to the seeded demo organization. Real organizations must run live LLM inference.",
+      });
+      return true;
+    }
+
+    let config;
+    try {
+      config = updateRuntimeConfig(
+        {
+          mode: normalizedMode,
+          provider: body.provider as string | undefined,
+          model: body.model as string | undefined,
+          baseUrl: body.baseUrl as string | undefined,
+          apiKey: body.apiKey as string | undefined,
+        },
+        tenantId
+      );
+    } catch (err: any) {
+      if (err instanceof LlmSimulationForbiddenError || err?.code === "LLM_SIMULATION_FORBIDDEN") {
+        sendJson(403, {
+          success: false,
+          error: "LLM_SIMULATION_FORBIDDEN",
+          message: err.message,
+        });
+        return true;
+      }
+      sendJson(400, {
+        success: false,
+        error: "BAD_REQUEST",
+        message: err?.message || "Invalid LLM configuration.",
+      });
+      return true;
+    }
 
     sendJson(200, {
       success: true,
       live: config.mode === "live",
       simulated: config.mode !== "live",
+      simulationAllowed: config.simulationAllowed,
+      configured: config.configured,
       config,
     });
     return true;

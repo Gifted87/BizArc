@@ -134,7 +134,7 @@ export function AgentsView() {
   const [llmLoading, setLlmLoading] = useState<boolean>(true);
   const [llmError, setLlmError] = useState<string | null>(null);
 
-  const [modeInput, setModeInput] = useState<LlmMode>("simulation");
+  const [modeInput, setModeInput] = useState<LlmMode>("live");
   const [providerInput, setProviderInput] = useState<string>("");
   const [modelInput, setModelInput] = useState<string>("");
   const [baseUrlInput, setBaseUrlInput] = useState<string>("");
@@ -214,6 +214,8 @@ export function AgentsView() {
     void loadAll();
   }, [loadAll]);
 
+  const simulationAllowed = Boolean(llmConfig?.simulationAllowed);
+
   const handleSaveLlmConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canMutateLlm) return;
@@ -221,6 +223,7 @@ export function AgentsView() {
     setSavingLlm(true);
     setLlmFeedback(null);
 
+    const effectiveSaveMode: LlmMode = simulationAllowed ? modeInput : "live";
     const payload: {
       mode?: LlmMode;
       provider?: string;
@@ -228,7 +231,7 @@ export function AgentsView() {
       baseUrl?: string;
       apiKey?: string;
     } = {
-      mode: modeInput,
+      mode: effectiveSaveMode,
       provider: providerInput.trim(),
       model: modelInput.trim(),
       baseUrl: baseUrlInput.trim(),
@@ -611,12 +614,33 @@ export function AgentsView() {
           title="AI Engine Settings (Runtime LLM Router)"
           actions={
             llmConfig && (
-              <Badge tone={effectiveMode === "live" ? "auto" : "gate"}>
-                {effectiveMode === "live" ? "LIVE MODE" : "SIMULATION MODE"}
+              <Badge
+                tone={
+                  !simulationAllowed && !llmConfig.hasApiKey
+                    ? "gate"
+                    : effectiveMode === "live"
+                    ? "auto"
+                    : "info"
+                }
+              >
+                {!simulationAllowed && !llmConfig.hasApiKey
+                  ? "SETUP REQUIRED (NO API KEY)"
+                  : effectiveMode === "live"
+                  ? "LIVE MODE"
+                  : "SIMULATION MODE (DEMO ONLY)"}
               </Badge>
             )
           }
         >
+          {!simulationAllowed && llmConfig && !llmConfig.hasApiKey && (
+            <div style={{ marginBottom: 16 }}>
+              <Banner tone="gate" title="LLM Provider Not Configured (LLM_PROVIDER_NOT_CONFIGURED)">
+                Simulated AI is disabled for live organizations. Choose a provider preset below and
+                save your API key (or configure OPENROUTER_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY
+                on the server) before invoking autonomous agent reasoning.
+              </Banner>
+            </div>
+          )}
           {llmError && (
             <div style={{ marginBottom: 16 }}>
               <Banner tone="danger" title="Failed to Load AI Engine Settings">
@@ -668,28 +692,34 @@ export function AgentsView() {
                     Inference Mode
                   </strong>
                   <span className="bz-muted" style={{ fontSize: "0.82rem" }}>
-                    Switch between deterministic zero-cost simulation and live OpenAI-compatible or Anthropic LLM reasoning.
+                    {simulationAllowed
+                      ? "Seeded demo organization: switch between deterministic simulation and live OpenAI-compatible or Anthropic LLM reasoning."
+                      : "Live LLM inference only. Real organizations never run on simulated responses."}
                   </span>
                 </div>
-                <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
-                  <Switch
-                    checked={modeInput === "live"}
-                    onChange={(checked) => setModeInput(checked ? "live" : "simulation")}
-                    label={modeInput === "live" ? "Live LLM" : "Simulation"}
-                    disabled={!canMutateLlm || savingLlm}
-                  />
-                  <div style={{ width: 170 }}>
-                    <Select<LlmMode>
-                      value={modeInput}
-                      onChange={setModeInput}
+                {simulationAllowed ? (
+                  <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+                    <Switch
+                      checked={modeInput === "live"}
+                      onChange={(checked) => setModeInput(checked ? "live" : "simulation")}
+                      label={modeInput === "live" ? "Live LLM" : "Simulation"}
                       disabled={!canMutateLlm || savingLlm}
-                      options={[
-                        { value: "simulation", label: "Simulation" },
-                        { value: "live", label: "Live LLM" },
-                      ]}
                     />
+                    <div style={{ width: 170 }}>
+                      <Select<LlmMode>
+                        value={modeInput}
+                        onChange={setModeInput}
+                        disabled={!canMutateLlm || savingLlm}
+                        options={[
+                          { value: "simulation", label: "Simulation" },
+                          { value: "live", label: "Live LLM" },
+                        ]}
+                      />
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <Badge tone="auto">Live Inference Only</Badge>
+                )}
               </div>
 
               {/* Quick provider presets */}

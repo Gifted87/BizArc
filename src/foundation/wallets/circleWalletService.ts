@@ -33,6 +33,16 @@ export class CircleWalletService {
     return this.client !== null;
   }
 
+  public async createWalletSet(name: string): Promise<string> {
+    if (!this.client) {
+      throw new Error("CIRCLE_NOT_CONFIGURED: Configure CIRCLE_API_KEY and CIRCLE_ENTITY_SECRET on the server to provision managed wallets.");
+    }
+    const response = await this.client.createWalletSet({ name });
+    const walletSetId = response.data?.walletSet?.id;
+    if (!walletSetId) throw new Error("CIRCLE_WALLET_SET_FAILED: Circle API did not return a walletSet ID.");
+    return walletSetId;
+  }
+
   /**
    * Provisions a real Circle Developer-Controlled Wallet on Arc (or specified blockchain).
    * Auto-creates a wallet set if CIRCLE_WALLET_SET_ID is not yet populated.
@@ -41,6 +51,8 @@ export class CircleWalletService {
     name?: string;
     refId?: string;
     blockchain?: string;
+    walletSetId?: string;
+    accountType?: "EOA" | "SCA";
   }): Promise<{
     walletId: string;
     address: `0x${string}`;
@@ -53,7 +65,7 @@ export class CircleWalletService {
       );
     }
 
-    let targetWalletSetId = this.walletSetId;
+    let targetWalletSetId = params?.walletSetId ?? this.walletSetId;
     if (!targetWalletSetId) {
       const wsRes = await this.client.createWalletSet({
         name: params?.name ? `${params.name} Wallet Set` : "BizArc Treasury Wallet Set",
@@ -70,6 +82,7 @@ export class CircleWalletService {
       blockchains: [blockchain as any],
       count: 1,
       walletSetId: targetWalletSetId,
+      accountType: params?.accountType ?? (process.env.CIRCLE_WALLET_ACCOUNT_TYPE === "SCA" ? "SCA" : "EOA"),
       ...(params?.name || params?.refId
         ? {
             metadata: [
@@ -143,6 +156,53 @@ export class CircleWalletService {
       transactionId: tx?.id ?? "",
       state: tx?.state ?? "INITIATED",
     };
+  }
+
+  /** Submit an ERC-20/native transfer from the specified Circle-controlled source wallet. */
+  public async createTransferTransaction(params: {
+    walletAddress: string;
+    blockchain: string;
+    destinationAddress: string;
+    tokenAddress: string;
+    amount: string;
+    idempotencyKey: string;
+    feeLevel?: "LOW" | "MEDIUM" | "HIGH";
+  }): Promise<{ transactionId: string; state: string }> {
+    if (!this.client) {
+      throw new Error("CIRCLE_NOT_CONFIGURED: Configure CIRCLE_API_KEY and CIRCLE_ENTITY_SECRET to submit account wallet transfers.");
+    }
+    const response = await (this.client as any).createTransaction({
+      blockchain: params.blockchain,
+      walletAddress: params.walletAddress,
+      destinationAddress: params.destinationAddress,
+      tokenAddress: params.tokenAddress,
+      amount: [params.amount],
+      idempotencyKey: params.idempotencyKey,
+      fee: { type: "level", config: { feeLevel: params.feeLevel ?? "MEDIUM" } },
+    });
+    const tx = response.data?.transaction ?? response.data;
+    if (!tx?.id) throw new Error("CIRCLE_TRANSFER_SUBMISSION_FAILED: Circle did not return a transaction ID.");
+    return { transactionId: tx.id, state: tx.state ?? "INITIATED" };
+  }
+
+  /** Wait for Circle's transfer to reach a terminal state and return its chain hash. */
+  public async waitForTransaction(id: string, timeoutMs = 120_000): Promise<{ txHash: `0x${string}`; state: string }> {
+    const terminal = new Set(["COMPLETE", "FAILED", "CANCELLED", "DENIED"]);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const tx = await this.getTransaction(id);
+      const state = String(tx?.state ?? "").toUpperCase();
+      if (terminal.has(state)) {
+        if (state !== "COMPLETE") {
+          throw new Error(`CIRCLE_TRANSFER_${state}: ${tx?.errorReason || `Circle transaction ${id} ended in ${state}.`}`);
+        }
+        const rawHash = tx?.txHash ?? tx?.transactionHash;
+        if (!rawHash) throw new Error(`CIRCLE_TRANSFER_HASH_MISSING: Circle marked transaction ${id} complete without a chain hash.`);
+        return { txHash: (String(rawHash).startsWith("0x") ? String(rawHash) : `0x${rawHash}`) as `0x${string}`, state };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+    throw new Error(`CIRCLE_TRANSFER_PENDING: Circle transaction ${id} did not settle before the polling timeout.`);
   }
 
   /**

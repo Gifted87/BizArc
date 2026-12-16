@@ -56,49 +56,14 @@ const RAIL_CARDS: Array<{
   subtitle: string;
   badge: string;
   tone: Tone;
-}> = [
-  {
-    rail: "DISBURSAL_VAULT",
-    index: 1,
-    title: "Rail 1 — DisbursalVault",
-    subtitle: "On-chain Smart Vault on Arc L1 for allowlisted corporate payees with atomic ledger anchoring.",
-    badge: "On-Chain Vault",
-    tone: "liquid",
-  },
-  {
-    rail: "MODULAR_SESSION_KEY",
-    index: 2,
-    title: "Rail 2 — Modular Session Key",
-    subtitle: "Scoped ERC-7579 session key execution within pre-authorized spend & category caps.",
-    badge: "ERC-7579 Scoped",
-    tone: "auto",
-  },
-  {
-    rail: "ERC3009_AUTHORIZATION",
-    index: 3,
-    title: "Rail 3 — ERC-3009 Authorization",
-    subtitle: "Gasless signed transferWithAuthorization mandate settled directly in USDC.",
-    badge: "Gasless Mandate",
-    tone: "invested",
-  },
-  {
-    rail: "GATEWAY_X402",
-    index: 4,
-    title: "Rail 4 — Gateway x402",
-    subtitle: "Pay-per-call HTTP 402 settlement directly to a vendor's programmatic payment endpoint URL.",
-    badge: "HTTP 402 API",
-    tone: "info",
-  },
-  {
-    rail: "FIAT_PAYOUT",
-    index: 5,
-    title: "Rail 5 — Circle Fiat Payout",
-    subtitle: "Convert USDC to bank wire or card settlement via Circle Mint (Fedwire, ACH, SEPA, SWIFT, Push-to-Card).",
-    badge: "Bank & Card",
-    tone: "gate",
-  },
-];
-
+}> = [{
+  rail: "CIRCLE_DEVELOPER_CONTROLLED",
+  index: 1,
+  title: "Circle managed wallet",
+  subtitle: "Circle submits the USDC payout from this organization's treasury account on Arc L1.",
+  badge: "Arc USDC",
+  tone: "liquid",
+}];
 const FIAT_SUBMETHODS: T.FiatSubMethod[] = [
   "FEDWIRE",
   "ACH",
@@ -108,17 +73,7 @@ const FIAT_SUBMETHODS: T.FiatSubMethod[] = [
 ];
 
 function normalizeVendor(raw: any): VendorOption {
-  const railRaw = String(raw?.preferredRail || raw?.payoutRail || "DISBURSAL_VAULT").toUpperCase();
-  const validRails: T.PaymentRail[] = [
-    "DISBURSAL_VAULT",
-    "MODULAR_SESSION_KEY",
-    "ERC3009_AUTHORIZATION",
-    "GATEWAY_X402",
-    "FIAT_PAYOUT",
-  ];
-  const preferredRail: T.PaymentRail = validRails.includes(railRaw as T.PaymentRail)
-    ? (railRaw as T.PaymentRail)
-    : "DISBURSAL_VAULT";
+  const preferredRail: T.PaymentRail = "CIRCLE_DEVELOPER_CONTROLLED";
 
   return {
     vendorId: String(raw?.vendorId || raw?.vendor_id || raw?.id || ""),
@@ -185,7 +140,7 @@ export function PayVendorView() {
   const [reason, setReason] = useState<string>("");
 
   // Step 3: Rail selection
-  const [rail, setRail] = useState<T.PaymentRail>("DISBURSAL_VAULT");
+  const [rail, setRail] = useState<T.PaymentRail>("CIRCLE_DEVELOPER_CONTROLLED");
   const [fiatSubMethod, setFiatSubMethod] = useState<T.FiatSubMethod>("FEDWIRE");
   const [endpointUrl, setEndpointUrl] = useState<string>("");
   const [vendorBanks, setVendorBanks] = useState<VendorBankItem[]>([]);

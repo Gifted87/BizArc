@@ -91,7 +91,7 @@ export function InvoiceIntakeView() {
   });
   const [invoiceRef, setInvoiceRef] = useState("");
   const [poReference, setPoReference] = useState("");
-  const [preferredRail, setPreferredRail] = useState<T.PaymentRail>("DISBURSAL_VAULT");
+  const [preferredRail, setPreferredRail] = useState<T.PaymentRail>("CIRCLE_DEVELOPER_CONTROLLED");
   const [rawText, setRawText] = useState("");
 
   const [submitBusy, setSubmitBusy] = useState(false);
@@ -198,10 +198,7 @@ export function InvoiceIntakeView() {
 
   const railOptions = useMemo(
     () =>
-      (Object.keys(RAIL_LABEL) as T.PaymentRail[]).map((r) => ({
-        value: r,
-        label: RAIL_LABEL[r],
-      })),
+      [{ value: "CIRCLE_DEVELOPER_CONTROLLED", label: RAIL_LABEL.CIRCLE_DEVELOPER_CONTROLLED }],
     []
   );
 

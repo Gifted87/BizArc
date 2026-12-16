@@ -29,19 +29,8 @@ interface NormalizedVendor {
   paymentEndpointUrl?: string;
 }
 
-const VALID_RAILS: T.PaymentRail[] = [
-  "DISBURSAL_VAULT",
-  "MODULAR_SESSION_KEY",
-  "ERC3009_AUTHORIZATION",
-  "GATEWAY_X402",
-  "FIAT_PAYOUT",
-];
-
 function normalizeVendor(raw: any): NormalizedVendor {
-  const rawRail = String(raw?.preferredRail || raw?.payoutRail || "DISBURSAL_VAULT").toUpperCase();
-  const preferredRail: T.PaymentRail = VALID_RAILS.includes(rawRail as T.PaymentRail)
-    ? (rawRail as T.PaymentRail)
-    : "DISBURSAL_VAULT";
+  const preferredRail: T.PaymentRail = "CIRCLE_DEVELOPER_CONTROLLED";
 
   return {
     vendorId: String(raw?.vendorId || raw?.vendor_id || raw?.id || ""),
@@ -79,7 +68,7 @@ export function VendorsView() {
   const [newVendorName, setNewVendorName] = useState<string>("");
   const [newVendorCategory, setNewVendorCategory] = useState<string>("INFRASTRUCTURE");
   const [newVendorAddress, setNewVendorAddress] = useState<string>("");
-  const [newVendorRail, setNewVendorRail] = useState<T.PaymentRail>("DISBURSAL_VAULT");
+  const [newVendorRail, setNewVendorRail] = useState<T.PaymentRail>("CIRCLE_DEVELOPER_CONTROLLED");
   const [newVendorEndpoint, setNewVendorEndpoint] = useState<string>("");
   const [newVendorTaxId, setNewVendorTaxId] = useState<string>("");
 
@@ -476,19 +465,13 @@ export function VendorsView() {
                 </Field>
               </div>
 
-              <Field label="Preferred Settlement Rail">
+              <Field label="Automatic payout method">
                 {(id) => (
                   <Select
                     id={id}
                     value={newVendorRail}
                     onChange={(v) => setNewVendorRail(v as T.PaymentRail)}
-                    options={[
-                      { value: "DISBURSAL_VAULT", label: "Rail 1: DisbursalVault (Arc L1)" },
-                      { value: "MODULAR_SESSION_KEY", label: "Rail 2: Modular Session Key (ERC-7579)" },
-                      { value: "ERC3009_AUTHORIZATION", label: "Rail 3: ERC-3009 Gasless Authorization" },
-                      { value: "GATEWAY_X402", label: "Rail 4: Gateway x402 (HTTP 402)" },
-                      { value: "FIAT_PAYOUT", label: "Rail 5: Circle Fiat Payout (Wire/ACH/SEPA/SWIFT/Card)" },
-                    ]}
+                    options={[{ value: "CIRCLE_DEVELOPER_CONTROLLED", label: "Circle managed wallet (Arc USDC)" }]}
                   />
                 )}
               </Field>

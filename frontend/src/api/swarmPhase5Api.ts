@@ -38,11 +38,15 @@ export interface LlmConfigDto {
   model: string;
   hasApiKey: boolean;
   maskedApiKey?: string;
+  simulationAllowed?: boolean;
+  configured?: boolean;
 }
 
 export interface LlmConfigResponse {
   live: boolean;
   simulated: boolean;
+  simulationAllowed?: boolean;
+  configured?: boolean;
   config: LlmConfigDto;
 }
 
@@ -56,6 +60,7 @@ export interface UpdateLlmConfigRequest {
 
 export interface LlmTestResponse {
   ok: boolean;
+  errorCode?: string;
   mode: string;
   provider: string;
   model: string;

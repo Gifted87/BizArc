@@ -7,6 +7,9 @@ import { WizardSessionRepo } from "../database/repos/wizardSessionRepo.js";
 import { PasswordHasher } from "../security/passwordHasher.js";
 import { decryptSecret } from "../security/secretCipher.js";
 import { verifyTotpCode } from "../security/totp.js";
+import { DbClient } from "../database/dbClient.js";
+import { AuthActionTokenRepo, AuthActionPurpose } from "../database/repos/authActionTokenRepo.js";
+import { EmailService } from "./emailService.js";
 
 export interface SignUpParams {
   email: string;
@@ -27,6 +30,31 @@ export interface AuthResponse {
 }
 
 export class AuthService {
+  private static readonly RECOVERY_RESPONSE_FLOOR_MS = 350;
+
+  private static async issueActionToken(
+    userId: string,
+    purpose: AuthActionPurpose,
+    lifetimeMs: number
+  ): Promise<string> {
+    const rawToken = PasswordHasher.generateSecureToken(
+      purpose === "VERIFY_EMAIL" ? "verify_email" : "password_reset",
+      32
+    );
+    await AuthActionTokenRepo.issue({
+      userId,
+      purpose,
+      tokenHash: PasswordHasher.hashToken(rawToken),
+      expiresAt: new Date(Date.now() + lifetimeMs),
+    });
+    return rawToken;
+  }
+
+  private static async maintainRecoveryResponseFloor(startedAt: number): Promise<void> {
+    const remaining = this.RECOVERY_RESPONSE_FLOOR_MS - (Date.now() - startedAt);
+    if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+  }
+
   /**
    * Complete B2B Sign-Up Flow:
    * 1. Validates inputs
@@ -34,14 +62,19 @@ export class AuthService {
    * 3. Creates User
    * 4. Provisions primary Tenant
    * 5. Assigns OWNER role in TenantMembership
-   * 6. Generates persistent database-backed Session token
+   * 6. Issues a hashed, single-use email verification token; no session is created yet.
    */
-  public static async signUp(params: SignUpParams): Promise<AuthResponse> {
+  public static async signUp(params: SignUpParams): Promise<{
+    user: SafeUserRecord;
+    tenant: TenantRecord;
+    verificationRequired: true;
+    verificationEmailSent: boolean;
+  }> {
     const email = params.email?.toLowerCase().trim();
     if (!email || !email.includes("@")) {
       throw new Error("INVALID_EMAIL: A valid email address is required.");
     }
-    if (!params.password || params.password.length < 8) {
+    if (typeof params.password !== "string" || params.password.length < 8 || params.password.length > 1024) {
       throw new Error("PASSWORD_TOO_SHORT: Password must be at least 8 characters.");
     }
     if (!params.fullName || params.fullName.trim().length === 0) {
@@ -49,6 +82,11 @@ export class AuthService {
     }
     if (!params.companyName || params.companyName.trim().length === 0) {
       throw new Error("COMPANY_NAME_REQUIRED: Company name is required.");
+    }
+    if (!EmailService.isConfigured()) {
+      throw new Error(
+        "EMAIL_DELIVERY_NOT_CONFIGURED: Configure Resend or SMTP credentials, EMAIL_FROM, and APP_BASE_URL before account signup."
+      );
     }
 
     const existingUser = await UserRepo.getUserByEmail(email);
@@ -77,7 +115,8 @@ export class AuthService {
       email,
       password_hash: passwordHash,
       full_name: params.fullName.trim(),
-      status: "ACTIVE",
+      email_verified: false,
+      status: "PENDING_VERIFICATION",
     });
 
     // 3. Provision Tenant
@@ -127,29 +166,24 @@ export class AuthService {
       },
     });
 
-    // 5. Create persistent session (30 days validity)
-    const rawSessionToken = PasswordHasher.generateSecureToken("session_user", 32);
-    const tokenHash = PasswordHasher.hashToken(rawSessionToken);
-    const expiresAt = new Date(Date.now() + 30 * 86400 * 1000);
-
-    await UserSessionRepo.createSession({
-      user_id: user.user_id,
-      active_tenant_id: tenant.tenant_id,
-      token_hash: tokenHash,
-      expires_at: expiresAt,
-    });
-
-    const safeUser = UserRepo.toSafeUser(user);
-    const permissions = TenantMembershipRepo.getPermissionsForRole("OWNER");
-    const availableTenants = await TenantRepo.listTenantsForUser(user.user_id);
+    const verificationToken = await this.issueActionToken(
+      user.user_id,
+      "VERIFY_EMAIL",
+      24 * 60 * 60 * 1000
+    );
+    let verificationEmailSent = true;
+    try {
+      await EmailService.sendVerification(user.email, verificationToken);
+    } catch (err) {
+      verificationEmailSent = false;
+      console.error("[Auth] Signup verification email delivery failed:", (err as any)?.message || err);
+    }
 
     return {
-      user: safeUser,
+      user: UserRepo.toSafeUser(user),
       tenant,
-      sessionToken: rawSessionToken,
-      role: "OWNER",
-      permissions,
-      availableTenants,
+      verificationRequired: true,
+      verificationEmailSent,
     };
   }
 
@@ -177,13 +211,19 @@ export class AuthService {
       throw new Error("INVALID_CREDENTIALS: Invalid email or password.");
     }
 
-    if (user.status !== "ACTIVE") {
-      throw new Error(`ACCOUNT_DISABLED: User account is ${user.status.toLowerCase()}. Contact support.`);
-    }
-
     const isPasswordValid = await PasswordHasher.verifyPassword(params.password, user.password_hash);
     if (!isPasswordValid) {
       throw new Error("INVALID_CREDENTIALS: Invalid email or password.");
+    }
+
+    if (!user.email_verified || user.status === "PENDING_VERIFICATION") {
+      throw new Error(
+        "EMAIL_NOT_VERIFIED: Verify your email address before signing in. You can request a new verification link."
+      );
+    }
+
+    if (user.status !== "ACTIVE") {
+      throw new Error(`ACCOUNT_DISABLED: User account is ${user.status.toLowerCase()}. Contact support.`);
     }
 
     if (user.mfa_enabled && user.mfa_secret) {
@@ -304,5 +344,86 @@ export class AuthService {
     if (!sessionToken) return false;
     const tokenHash = PasswordHasher.hashToken(sessionToken);
     return UserSessionRepo.revokeSession(tokenHash);
+  }
+
+  public static async verifyEmail(rawToken: string): Promise<boolean> {
+    if (!rawToken || rawToken.length > 256) return false;
+    return DbClient.withTransaction(async (client) => {
+      const userId = await AuthActionTokenRepo.consumeWithinTransaction(
+        client,
+        PasswordHasher.hashToken(rawToken),
+        "VERIFY_EMAIL"
+      );
+      if (!userId) return false;
+      const result = await client.query(
+        `UPDATE users
+         SET email_verified = TRUE,
+             email_verified_at = COALESCE(email_verified_at, NOW()),
+             status = CASE WHEN status = 'PENDING_VERIFICATION' THEN 'ACTIVE' ELSE status END,
+             updated_at = NOW()
+         WHERE user_id = $1;`,
+        [userId]
+      );
+      return (result.rowCount ?? 0) > 0;
+    });
+  }
+
+  public static async resendVerification(emailInput: string): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const email = emailInput?.trim().toLowerCase();
+      if (email && email.length <= 255) {
+        const user = await UserRepo.getUserByEmail(email);
+        if (user && !user.email_verified && user.status === "PENDING_VERIFICATION") {
+          const token = await this.issueActionToken(user.user_id, "VERIFY_EMAIL", 24 * 60 * 60 * 1000);
+          void EmailService.sendVerification(user.email, token).catch((err) =>
+            console.error("[Auth] Verification email delivery failed:", err?.message || err)
+          );
+        }
+      }
+    } finally {
+      await this.maintainRecoveryResponseFloor(startedAt);
+    }
+  }
+
+  public static async requestPasswordReset(emailInput: string): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const email = emailInput?.trim().toLowerCase();
+      if (email && email.length <= 255) {
+        const user = await UserRepo.getUserByEmail(email);
+        if (user && user.status !== "DEACTIVATED") {
+          const token = await this.issueActionToken(user.user_id, "PASSWORD_RESET", 60 * 60 * 1000);
+          void EmailService.sendPasswordReset(user.email, token).catch((err) =>
+            console.error("[Auth] Password reset email delivery failed:", err?.message || err)
+          );
+        }
+      }
+    } finally {
+      await this.maintainRecoveryResponseFloor(startedAt);
+    }
+  }
+
+  public static async resetPassword(rawToken: string, newPassword: string): Promise<boolean> {
+    if (typeof rawToken !== "string" || !rawToken || rawToken.length > 256) return false;
+    if (typeof newPassword !== "string" || newPassword.length < 8 || newPassword.length > 1024) {
+      throw new Error("PASSWORD_TOO_SHORT: Password must be at least 8 characters.");
+    }
+    const newPasswordHash = await PasswordHasher.hashPassword(newPassword);
+    return DbClient.withTransaction(async (client) => {
+      const userId = await AuthActionTokenRepo.consumeWithinTransaction(
+        client,
+        PasswordHasher.hashToken(rawToken),
+        "PASSWORD_RESET"
+      );
+      if (!userId) return false;
+      const updated = await client.query(
+        `UPDATE users SET password_hash = $1, updated_at = NOW() WHERE user_id = $2;`,
+        [newPasswordHash, userId]
+      );
+      if ((updated.rowCount ?? 0) === 0) return false;
+      await client.query(`DELETE FROM user_sessions WHERE user_id = $1;`, [userId]);
+      return true;
+    });
   }
 }

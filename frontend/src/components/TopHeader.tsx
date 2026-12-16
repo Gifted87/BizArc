@@ -125,6 +125,8 @@ export function TopHeader({
     company,
     sseStatus,
     llmMode,
+    llmSimulationAllowed,
+    llmConfigured,
     llmModeLoading,
     toggleLlmMode,
   } = useTreasury();
@@ -374,42 +376,71 @@ export function TopHeader({
             </button>
           )}
 
-          {/* Interactive LLM Mode Toggle Pill */}
-          <button
-            type="button"
-            disabled={llmModeLoading || isReadOnlyRole}
-            onClick={() => {
-              if (isReadOnlyRole || llmModeLoading) return;
-              void toggleLlmMode();
-            }}
-            title={
-              isReadOnlyRole
-                ? readOnlyTooltip
-                : `AI Swarm Inference Mode: ${llmMode === "live" ? "Live" : "Simulated"} (click to toggle)`
-            }
-            aria-label={`Toggle AI Swarm LLM inference mode (currently ${llmMode === "live" ? "Live" : "Simulated"})`}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 5,
-              padding: "4px 9px",
-              borderRadius: 999,
-              border: `1px solid ${llmMode === "live" ? "var(--auto)" : "var(--rule)"}`,
-              backgroundColor: "var(--paper)",
-              fontSize: "0.74rem",
-              fontWeight: 600,
-              color: llmMode === "live" ? "var(--auto)" : "var(--ink-2)",
-              cursor: isReadOnlyRole ? "not-allowed" : llmModeLoading ? "wait" : "pointer",
-              opacity: llmModeLoading || isReadOnlyRole ? 0.55 : 1,
-            }}
-          >
-            <Cpu size={12} />
-            <span>
-              {llmModeLoading
-                ? "LLM: Switching…"
-                : `LLM: ${llmMode === "live" ? "Live" : "Simulated"}`}
-            </span>
-          </button>
+          {/* LLM Status / Toggle (Simulation toggle permitted ONLY on seeded demo tenant) */}
+          {llmSimulationAllowed ? (
+            <button
+              type="button"
+              disabled={llmModeLoading || isReadOnlyRole}
+              onClick={() => {
+                if (isReadOnlyRole || llmModeLoading) return;
+                void toggleLlmMode();
+              }}
+              title={
+                isReadOnlyRole
+                  ? readOnlyTooltip
+                  : `Seeded Demo AI Swarm Mode: ${llmMode === "live" ? "Live" : "Simulated"} (click to switch to ${llmMode === "live" ? "Simulated" : "Live"})`
+              }
+              aria-label={`Toggle AI Swarm LLM inference mode (currently ${llmMode === "live" ? "Live" : "Simulated"})`}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                padding: "4px 9px",
+                borderRadius: 999,
+                border: `1px solid ${llmMode === "live" ? "var(--auto)" : "var(--rule)"}`,
+                backgroundColor: "var(--paper)",
+                fontSize: "0.74rem",
+                fontWeight: 600,
+                color: llmMode === "live" ? "var(--auto)" : "var(--ink-2)",
+                cursor: isReadOnlyRole ? "not-allowed" : llmModeLoading ? "wait" : "pointer",
+                opacity: llmModeLoading || isReadOnlyRole ? 0.55 : 1,
+              }}
+            >
+              <Cpu size={12} />
+              <span>
+                {llmModeLoading
+                  ? "LLM: Switching…"
+                  : `LLM: ${llmMode === "live" ? "Live" : "Simulated"}`}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => navigate("/agents")}
+              title={
+                llmConfigured
+                  ? "AI Swarm running on Live LLM provider — click to manage provider settings"
+                  : "Live LLM API key not configured — click to configure provider in AI Swarm Settings"
+              }
+              aria-label={llmConfigured ? "LLM: Live" : "LLM: Setup Required"}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                padding: "4px 9px",
+                borderRadius: 999,
+                border: `1px solid ${llmConfigured ? "var(--auto)" : "var(--gate)"}`,
+                backgroundColor: "var(--paper)",
+                fontSize: "0.74rem",
+                fontWeight: 600,
+                color: llmConfigured ? "var(--auto)" : "var(--gate)",
+                cursor: "pointer",
+              }}
+            >
+              <Cpu size={12} />
+              <span>{llmConfigured ? "LLM: Live" : "LLM: Setup Required"}</span>
+            </button>
+          )}
 
           {/* Live SSE Connection Dot */}
           <span

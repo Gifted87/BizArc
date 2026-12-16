@@ -50,7 +50,7 @@ export interface AuthContextValue {
     fullName?: string;
     name?: string;
     companyName?: string;
-  }) => Promise<{ success: boolean; error?: string }>;
+  }) => Promise<{ success: boolean; error?: string; verificationEmailSent?: boolean }>;
   loginWithWallet: (
     address: string,
     signature: string,
@@ -361,7 +361,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       fullName?: string;
       name?: string;
       companyName?: string;
-    }): Promise<{ success: boolean; error?: string }> => {
+    }): Promise<{ success: boolean; error?: string; verificationEmailSent?: boolean }> => {
       const res = await apiRequest("/api/auth/signup", {
         method: "POST",
         skipAuth: true,
@@ -376,14 +376,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { success: false, error: res.error || "Sign up failed" };
       }
 
-      applySessionFromResponse(res);
-      const parsed = extractAuthPayload(res);
-      if (parsed.token && !parsed.user) {
-        await refreshMe();
-      }
-      return { success: true };
+      return { success: true, verificationEmailSent: res.verificationEmailSent !== false };
     },
-    [applySessionFromResponse, refreshMe]
+    []
   );
 
   const loginWithWallet = useCallback(

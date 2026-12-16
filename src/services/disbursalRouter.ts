@@ -89,13 +89,13 @@ export class DisbursalRouter {
     const sessionKeyId = railConfig.sessionKeyId || (rail === "MODULAR_SESSION_KEY" ? `session_${liability.vendor_id}` : undefined);
 
     const intent: UniversalDisbursalIntent = {
-      intentId: `DISB_${liability.liability_id ? liability.liability_id.replace(/-/g, '').slice(0, 16) : Date.now()}_${Date.now()}`,
+      intentId: `DISB_${liability.liability_id || liabilityId}`,
       primaryAccountId: liability.account_id,
+      companyId,
       vendorId: liability.vendor_id,
       vendorName: liability.title,
       amountUsdc: liability.amount_usdc,
       payoutAddress: liability.payout_address || undefined,
-      serviceUrl,
       declaredReason: `Disbursal for '${liability.title}' ($${liability.amount_usdc.toFixed(6)} USDC) via ${rail}.`,
       invoiceId: liability.title,
       poReference: poRef,
@@ -104,7 +104,6 @@ export class DisbursalRouter {
       deliveryProofHash: deliveryProof,
       requireThreeWayMatch: requireThreeWay,
       sessionKeyId,
-      beneficiaryBank: railConfig.beneficiaryBank,
     };
 
     const execution = await this.paymentRouter.routeAndExecute({

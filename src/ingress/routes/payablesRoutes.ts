@@ -796,8 +796,6 @@ export const payablesRouter: DomainRouter = async (ctx: RouteContext): Promise<b
         vendorName: vendor?.name || body.vendorId,
         amountUsdc: amountNum,
         payoutAddress: body.payoutAddress || vendor?.verified_payout_address || undefined,
-        serviceUrl: body.paymentEndpointUrl || (vendor as any)?.payment_endpoint_url || undefined,
-        beneficiaryBank,
         declaredReason:
           body.declaredReason || `Guided AP payment to ${vendor?.name || body.vendorId}`,
         invoiceId: body.invoiceRef,

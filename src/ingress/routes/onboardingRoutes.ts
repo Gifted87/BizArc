@@ -43,11 +43,7 @@ const ALLOWED_MUTATION_ROLES = new Set([
 const BLOCKED_ROLES = new Set(["AUDITOR_VIEWER", "AUDITOR", "VIEWER"]);
 
 const VALID_RAILS = new Set([
-  "DISBURSAL_VAULT",
-  "MODULAR_SESSION_KEY",
-  "ERC3009_AUTHORIZATION",
-  "GATEWAY_X402",
-  "FIAT_PAYOUT",
+  "CIRCLE_DEVELOPER_CONTROLLED",
 ]);
 
 const DEFAULT_DYNAMIC_RECORDS = new DynamicRecordsService();
@@ -268,6 +264,7 @@ async function enrichAccountForOnboarding(
     name: acc.name,
     role: acc.role,
     walletAddress: acc.wallet_address,
+    circleWalletId: acc.circle_wallet_id ?? null,
     chainId: acc.chain_id,
     minOperatingFloorUsdc: Number(acc.min_operating_floor_usdc ?? 0),
     safetyBufferRatio: Number(acc.safety_buffer_ratio ?? 1.2),

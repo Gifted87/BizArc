@@ -27,9 +27,9 @@ const DEFAULT_ADMIN_ROLE_HASH: Hex =
   "0x0000000000000000000000000000000000000000000000000000000000000000";
 
 const ARC_TESTNET_CHAIN_ID = 5042002;
-const ARC_TESTNET_NETWORK = "Arc Testnet";
-const ARC_TESTNET_EXPLORER_URL = "https://testnet.arcscan.app";
-const DEFAULT_ARC_RPC_URL = "https://rpc.testnet.arc.network";
+const ARC_TESTNET_NETWORK = "Arc Network Testnet";
+const ARC_TESTNET_EXPLORER_URL = "https://explorer.testnet.arc.io";
+const DEFAULT_ARC_RPC_URL = "https://rpc.testnet.arc.io";
 
 const DISBURSAL_VAULT_ABI = parseAbi([
   "function updateCaps(uint256 _perTxCap, uint256 _dailyCap, uint256 _threshold) external",

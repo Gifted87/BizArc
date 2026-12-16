@@ -8,11 +8,19 @@ CREATE TABLE IF NOT EXISTS treasury_accounts (
     name VARCHAR(128) NOT NULL,
     role VARCHAR(32) NOT NULL, -- 'OPEX_DEV', 'OPEX_GROWTH', 'PAYROLL', 'TREASURY_RESERVE', 'CAPEX'
     wallet_address VARCHAR(42) NOT NULL UNIQUE,
+    circle_wallet_id VARCHAR(128) UNIQUE,
     chain_id INT NOT NULL DEFAULT 5042, -- Arc Mainnet (5042) or Arc Testnet (5042002)
     min_operating_floor_usdc NUMERIC(18, 6) NOT NULL DEFAULT 500.000000,
     safety_buffer_ratio NUMERIC(5, 2) NOT NULL DEFAULT 1.20,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS tenant_circle_wallet_sets (
+    company_id VARCHAR(64) PRIMARY KEY,
+    wallet_set_id VARCHAR(128) NOT NULL UNIQUE,
+    blockchain VARCHAR(32) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- 2. Dynamic Liabilities Table
@@ -47,13 +55,13 @@ CREATE TABLE IF NOT EXISTS vendor_master_registry (
     last_verified_at TIMESTAMPTZ NOT NULL,
     change_lock BOOLEAN NOT NULL DEFAULT TRUE,
     payment_endpoint_url TEXT,
-    payout_rail VARCHAR(64) DEFAULT 'DISBURSAL_VAULT',
+    payout_rail VARCHAR(64) DEFAULT 'CIRCLE_DEVELOPER_CONTROLLED',
     rail_metadata JSONB DEFAULT '{}'::jsonb
 );
 
 ALTER TABLE vendor_master_registry
     ADD COLUMN IF NOT EXISTS payment_endpoint_url TEXT,
-    ADD COLUMN IF NOT EXISTS payout_rail VARCHAR(64) DEFAULT 'DISBURSAL_VAULT',
+    ADD COLUMN IF NOT EXISTS payout_rail VARCHAR(64) DEFAULT 'CIRCLE_DEVELOPER_CONTROLLED',
     ADD COLUMN IF NOT EXISTS rail_metadata JSONB DEFAULT '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_vendor_payout_addr ON vendor_master_registry(verified_payout_address);
@@ -447,7 +455,7 @@ CREATE INDEX IF NOT EXISTS idx_accounts_company ON treasury_accounts(company_id)
 
 ALTER TABLE account_liabilities
     ADD COLUMN IF NOT EXISTS company_id VARCHAR(64) NOT NULL DEFAULT 'default_org',
-    ADD COLUMN IF NOT EXISTS preferred_payment_rail VARCHAR(32) NOT NULL DEFAULT 'DISBURSAL_VAULT',
+    ADD COLUMN IF NOT EXISTS preferred_payment_rail VARCHAR(32) NOT NULL DEFAULT 'CIRCLE_DEVELOPER_CONTROLLED',
     ADD COLUMN IF NOT EXISTS payment_rail_config JSONB NOT NULL DEFAULT '{}'::jsonb,
     ADD COLUMN IF NOT EXISTS disbursal_rules JSONB NOT NULL DEFAULT '{"autoPayThresholdUsdc": 500, "requireThreeWayMatch": true, "preFlightLeadTimeHours": 48}'::jsonb,
     ADD COLUMN IF NOT EXISTS waterfall_override JSONB DEFAULT NULL;
@@ -624,7 +632,7 @@ CREATE INDEX IF NOT EXISTS idx_liabilities_sub_method ON account_liabilities(pay
 CREATE TABLE IF NOT EXISTS vendor_payment_preferences (
     preference_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     vendor_id VARCHAR(64) NOT NULL UNIQUE,
-    preferred_rail VARCHAR(32) NOT NULL DEFAULT 'DISBURSAL_VAULT',
+    preferred_rail VARCHAR(32) NOT NULL DEFAULT 'CIRCLE_DEVELOPER_CONTROLLED',
     preferred_sub_method VARCHAR(32),
     crypto_wallet_address VARCHAR(66),
     crypto_chain_id INTEGER DEFAULT 5042,
@@ -678,6 +686,8 @@ CREATE TABLE IF NOT EXISTS users (
     is_system_admin BOOLEAN NOT NULL DEFAULT FALSE,
     mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     mfa_secret VARCHAR(128),
+    email_verified BOOLEAN NOT NULL DEFAULT TRUE,
+    email_verified_at TIMESTAMPTZ,
     status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE', -- 'ACTIVE', 'LOCKED', 'DEACTIVATED'
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -736,6 +746,22 @@ CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON user_sessions(token_hash);
 CREATE INDEX IF NOT EXISTS idx_sessions_active_tenant ON user_sessions(active_tenant_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON user_sessions(expires_at);
+
+-- Hashed, single-use, expiring account verification and password reset tokens
+CREATE TABLE IF NOT EXISTS auth_action_tokens (
+    token_id VARCHAR(64) PRIMARY KEY,
+    user_id VARCHAR(64) NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    purpose VARCHAR(32) NOT NULL CHECK (purpose IN ('VERIFY_EMAIL', 'PASSWORD_RESET')),
+    token_hash VARCHAR(64) NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_action_tokens_user_purpose
+    ON auth_action_tokens(user_id, purpose, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_action_tokens_expiry
+    ON auth_action_tokens(expires_at);
 
 -- Tenant-Scoped API Keys (Scoped Machine-to-Machine Credentials)
 CREATE TABLE IF NOT EXISTS tenant_api_keys (

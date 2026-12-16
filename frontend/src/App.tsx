@@ -19,6 +19,9 @@ import { LoginView } from "./views/LoginView";
 import { SignupView } from "./views/SignupView";
 import { AcceptInviteView } from "./views/AcceptInviteView";
 import { SelectCompanyView } from "./views/SelectCompanyView";
+import { VerifyEmailView } from "./views/VerifyEmailView";
+import { ForgotPasswordView } from "./views/ForgotPasswordView";
+import { ResetPasswordView } from "./views/ResetPasswordView";
 
 // 11 Existing Authenticated Views
 import { OverviewView } from "./views/OverviewView";
@@ -55,7 +58,6 @@ import { AuditTrailView } from "./views/AuditTrailView";
 import { TxWitnessView } from "./views/TxWitnessView";
 
 // Phase 4 Views (Payment Rails & 14 Connectors)
-import { PaymentRailsHubView } from "./views/PaymentRailsHubView";
 import { ErpSyncView } from "./views/ErpSyncView";
 import { PollingSchedulerView } from "./views/PollingSchedulerView";
 
@@ -282,8 +284,8 @@ function AppShell() {
             <Route path="/payroll" element={<Navigate to="/payables/pay" replace />} />
             <Route path="/subscriptions" element={<Navigate to="/payments" replace />} />
 
-            {/* Section 3: Payment Rails (Phase 4 5-Tab Hub) */}
-            <Route path="/rails" element={<PaymentRailsHubView />} />
+            {/* Legacy multi-rail screens route into the unified Circle payout history. */}
+            <Route path="/rails" element={<Navigate to="/payments" replace />} />
             <Route path="/rails/fiat" element={<Navigate to="/rails" replace />} />
             <Route path="/rails/crypto" element={<Navigate to="/rails" replace />} />
             <Route path="/rails/disbursals" element={<Navigate to="/rails" replace />} />
@@ -483,9 +485,12 @@ export default function App() {
   return (
     <ErrorBoundary>
       <Routes>
-        {/* 4 Public Auth Routes */}
+        {/* Public Auth Routes */}
         <Route path="/login" element={<LoginView />} />
         <Route path="/signup" element={<SignupView />} />
+        <Route path="/verify-email" element={<VerifyEmailView />} />
+        <Route path="/forgot-password" element={<ForgotPasswordView />} />
+        <Route path="/reset-password" element={<ResetPasswordView />} />
         <Route path="/accept-invite" element={<AcceptInviteView />} />
         <Route path="/select-company" element={<SelectCompanyView />} />
 

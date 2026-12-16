@@ -1,6 +1,5 @@
 import { MovementPolicyRepo } from "../database/repos/movementPolicyRepo.js";
 import { VendorMasterRepo } from "../database/repos/vendorMasterRepo.js";
-import { VendorBankRepo } from "../database/repos/vendorBankRepo.js";
 import { VendorPaymentPreferenceRepo } from "../database/repos/vendorPaymentPreferenceRepo.js";
 import { MasterJournalRepo } from "../database/repos/masterJournalRepo.js";
 import { AuditLogRepo } from "../database/repos/auditLogRepo.js";
@@ -8,11 +7,9 @@ import { PermissionRequestRepo } from "../database/repos/permissionRequestRepo.j
 import { TreasuryAccountsRepo } from "../database/repos/treasuryAccountsRepo.js";
 import { ErpSyncRepo } from "../database/repos/erpSyncRepo.js";
 import { DynamicRecordsService } from "../records/dynamicRecordsService.js";
-import { DisbursalVaultRail } from "./rails/disbursalVaultRail.js";
-import { ModularSessionKeyRail, ModularSessionKeyRailAlias } from "./rails/modularSessionKeyRail.js";
-import { Erc3009AuthorizationRail, Erc3009AuthorizationPayload } from "./rails/erc3009AuthorizationRail.js";
-import { GatewayX402Rail } from "./rails/gatewayX402Rail.js";
-import { FiatPayoutRail } from "./rails/fiatPayoutRail.js";
+import type { ModularSessionKeyRailAlias } from "./rails/modularSessionKeyRail.js";
+import type { Erc3009AuthorizationPayload } from "./rails/erc3009AuthorizationRail.js";
+import { CircleDeveloperControlledRail } from "./rails/circleDeveloperControlledRail.js";
 import { AuthorizationGate } from "../security/authorizationGate.js";
 import { ClearanceCodeRepo } from "../database/repos/clearanceCodeRepo.js";
 import { CentralTreasuryYieldVaultService } from "../contracts/centralTreasuryYieldVaultService.js";
@@ -32,20 +29,12 @@ export interface RouterDisbursalIntent extends UniversalDisbursalIntent {
 }
 
 export class UniversalPaymentRouter {
-  private disbursalVaultRail: DisbursalVaultRail;
-  private modularSessionKeyRail: ModularSessionKeyRail;
-  private erc3009Rail: Erc3009AuthorizationRail;
-  private gatewayX402Rail: GatewayX402Rail;
-  private fiatPayoutRail: FiatPayoutRail;
   private dynamicRecords: DynamicRecordsService;
+  private circleRail: CircleDeveloperControlledRail;
 
   constructor() {
-    this.disbursalVaultRail = new DisbursalVaultRail();
-    this.modularSessionKeyRail = new ModularSessionKeyRail();
-    this.erc3009Rail = new Erc3009AuthorizationRail();
-    this.gatewayX402Rail = new GatewayX402Rail();
-    this.fiatPayoutRail = new FiatPayoutRail();
     this.dynamicRecords = new DynamicRecordsService();
+    this.circleRail = new CircleDeveloperControlledRail();
   }
 
   /**
@@ -70,10 +59,7 @@ export class UniversalPaymentRouter {
     sprsRequestId?: string;
   }): Promise<UniversalDisbursalExecutionResult> {
     const { intent, adminSignature, clearanceCode, sprsRequestId } = params;
-    const overrideRail: PaymentRailType | undefined =
-      params.overrideRail && ModularSessionKeyRail.isSessionKeyRail(params.overrideRail)
-        ? "MODULAR_SESSION_KEY"
-        : (params.overrideRail as PaymentRailType | undefined);
+    const overrideRail: PaymentRailType = "CIRCLE_DEVELOPER_CONTROLLED";
 
     // ─────────────────────────────────────────────────────────────────────────────
     // TWO-LAYER AUTHORIZATION CHECK: Enforcer Agent (Layer 1) vs Human SPRS (Layer 2)
@@ -150,7 +136,9 @@ export class UniversalPaymentRouter {
     // ─────────────────────────────────────────────────────────────────────────────
     // INVARIANT 2: RESOLVE BALANCES & ENFORCE MOVEMENT POLICY & PAYROLL PROTECTION
     // ─────────────────────────────────────────────────────────────────────────────
-    const primaryAcc = await TreasuryAccountsRepo.getAccountById(intent.primaryAccountId);
+    const primaryAcc = intent.companyId
+      ? await TreasuryAccountsRepo.getAccountByIdAndCompany(intent.primaryAccountId, intent.companyId)
+      : await TreasuryAccountsRepo.getAccountById(intent.primaryAccountId);
     const isPayrollRole = primaryAcc?.role === "PAYROLL" || intent.primaryAccountId.toLowerCase().includes("payroll");
     if (isPayrollRole && intent.category !== "PAYROLL") {
       return {
@@ -182,7 +170,9 @@ export class UniversalPaymentRouter {
     let resolvedBalances = params.accountBalances;
     if (!resolvedBalances) {
       resolvedBalances = {};
-      const accounts = await TreasuryAccountsRepo.getAllAccounts();
+      const accounts = intent.companyId
+        ? await TreasuryAccountsRepo.getAccountsByCompany(intent.companyId)
+        : await TreasuryAccountsRepo.getAllAccounts();
       for (const acc of accounts) {
         try {
           const trip = await this.dynamicRecords.getTripartiteBalance(acc.account_id);
@@ -232,48 +222,16 @@ export class UniversalPaymentRouter {
     const vendorPreference = await VendorPaymentPreferenceRepo.getPreference(intent.vendorId);
     let vendorRecord = await VendorMasterRepo.getVendorById(intent.vendorId);
 
-    // If intent has no beneficiaryBank but preference or rail indicates FIAT_PAYOUT, resolve bank
-    const isPreferredFiat = overrideRail === "FIAT_PAYOUT" || overrideRail === "FIAT_OFFRAMP" || vendorPreference?.preferred_rail === "FIAT_PAYOUT" || vendorPreference?.preferred_rail === "FIAT_OFFRAMP";
-    if (!intent.beneficiaryBank && isPreferredFiat) {
-      try {
-        const bankRecord = vendorPreference?.bank_account_id
-          ? await VendorBankRepo.getBankAccountById(vendorPreference.bank_account_id)
-          : await VendorBankRepo.getVerifiedBankAccount(intent.vendorId);
-
-        if (bankRecord) {
-          intent.beneficiaryBank = {
-            accountHolderName: bankRecord.account_holder_name,
-            ibanOrAccountNumber: bankRecord.iban_account_number,
-            routingOrSwift: bankRecord.routing_swift,
-            bankCountry: bankRecord.bank_country,
-            bankName: bankRecord.bank_name,
-            paymentSubMethod: (bankRecord.payment_sub_method as any) || vendorPreference?.preferred_sub_method || "FEDWIRE",
-            cardLast4: bankRecord.card_last4 || undefined,
-            cardToken: bankRecord.card_token || undefined,
-            cardNetwork: bankRecord.card_network || undefined,
-          };
-        }
-      } catch {
-        // Fallback if lookup fails
-      }
-    }
-
     if (!intent.sessionKeyId && vendorPreference?.session_key_id) {
       intent.sessionKeyId = vendorPreference.session_key_id;
     }
-    if (!intent.serviceUrl && vendorPreference?.service_endpoint_url) {
-      intent.serviceUrl = vendorPreference.service_endpoint_url;
-    }
+    intent.serviceUrl = undefined;
+    intent.beneficiaryBank = undefined;
 
     // Determine target rail (normalizing MODULAR_SESSION_KEYS alias -> MODULAR_SESSION_KEY)
-    const rawTargetRail =
-      overrideRail ||
-      vendorPreference?.preferred_rail ||
-      (vendorRecord as any)?.payout_rail ||
-      (intent.beneficiaryBank ? "FIAT_PAYOUT" : intent.serviceUrl ? "GATEWAY_X402" : "DISBURSAL_VAULT");
-    const activeRail: PaymentRailType = ModularSessionKeyRail.isSessionKeyRail(rawTargetRail)
-      ? "MODULAR_SESSION_KEY"
-      : (rawTargetRail as PaymentRailType);
+    // All vendor outflows use the account's Circle Developer-Controlled Wallet.
+    // Legacy rail preferences are retained as data only and never select an executor.
+    const activeRail: PaymentRailType = "CIRCLE_DEVELOPER_CONTROLLED";
 
     if (!vendorRecord && (intent.payoutAddress || intent.serviceUrl || intent.beneficiaryBank)) {
       vendorRecord = await VendorMasterRepo.registerVendor({
@@ -363,59 +321,7 @@ export class UniversalPaymentRouter {
     // ─────────────────────────────────────────────────────────────────────────────
     let railResult: UniversalDisbursalExecutionResult;
 
-    switch (activeRail) {
-      case "DISBURSAL_VAULT":
-        railResult = await this.disbursalVaultRail.execute(
-          intent,
-          allocationResult.allocations,
-          adminSignature,
-          {
-            permissionRequestId: sprsRequestId || intent.sprsRequestId,
-            nonce: intent.approvalNonce,
-            deadline: intent.approvalDeadline,
-          }
-        );
-        break;
-
-      case "MODULAR_SESSION_KEY":
-      case ("MODULAR_SESSION_KEYS" as PaymentRailType):
-        railResult = await this.modularSessionKeyRail.execute(
-          intent,
-          allocationResult.allocations,
-          intent.sessionKeyId
-        );
-        break;
-
-      case "ERC3009_AUTHORIZATION":
-        railResult = await this.erc3009Rail.execute(
-          intent,
-          allocationResult.allocations,
-          intent.erc3009Authorization
-        );
-        break;
-
-      case "GATEWAY_X402":
-        railResult = await this.gatewayX402Rail.execute(
-          intent,
-          allocationResult.allocations
-        );
-        break;
-
-      case "FIAT_PAYOUT":
-      case "FIAT_OFFRAMP":
-        railResult = await this.fiatPayoutRail.execute(
-          intent,
-          allocationResult.allocations,
-          adminSignature
-        );
-        if (railResult && activeRail === "FIAT_OFFRAMP") {
-          railResult.rail = "FIAT_OFFRAMP";
-        }
-        break;
-
-      default:
-        throw new Error(`Unsupported payment rail: ${activeRail}`);
-    }
+    railResult = await this.circleRail.execute(intent, allocationResult.allocations);
 
     // If rail returned ESCALATE_TO_SPRS, persist SPRS permission request if not already logged
     if (railResult.status === "ESCALATE_TO_SPRS" && railResult.sprsRequestId) {

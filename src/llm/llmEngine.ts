@@ -40,6 +40,58 @@ export interface LlmRuntimeConfig {
   model: string;
   hasApiKey: boolean;
   maskedApiKey?: string;
+  simulationAllowed: boolean;
+  configured: boolean;
+}
+
+export class LlmProviderNotConfiguredError extends Error {
+  public readonly code = "LLM_PROVIDER_NOT_CONFIGURED";
+  constructor(message: string) {
+    super(message);
+    this.name = "LlmProviderNotConfiguredError";
+  }
+}
+
+export class LlmSimulationForbiddenError extends Error {
+  public readonly code = "LLM_SIMULATION_FORBIDDEN";
+  constructor(message: string) {
+    super(message);
+    this.name = "LlmSimulationForbiddenError";
+  }
+}
+
+const DEFAULT_DEMO_SIMULATION_TENANTS = new Set([
+  "org_halcyon",
+  "halcyon-robotics",
+]);
+
+/**
+ * Simulated LLM inference is restricted strictly to the seeded demo organization
+ * (or the unit test environment NODE_ENV === "test"). Real/new organizations must run live inference.
+ */
+export function isSimulationAllowedForTenant(companyId?: string): boolean {
+  if (process.env.NODE_ENV === "test") {
+    return true;
+  }
+  const normalized =
+    typeof companyId === "string" && companyId.trim().length > 0
+      ? companyId.trim().toLowerCase()
+      : llmTenantContext.getStore()?.trim().toLowerCase() || "";
+  if (!normalized || normalized === DEFAULT_TENANT_KEY) {
+    return false;
+  }
+  if (DEFAULT_DEMO_SIMULATION_TENANTS.has(normalized)) {
+    return true;
+  }
+  const extraRaw = process.env.DEMO_SIMULATION_TENANT_IDS || "";
+  if (extraRaw.trim()) {
+    for (const part of extraRaw.split(",")) {
+      if (part.trim().toLowerCase() === normalized) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -128,6 +180,11 @@ export class UniversalOpenAiCompatibleEngine implements ILlmEngine {
     tools?: LlmToolDefinition[],
     options?: LlmOptions
   ): Promise<LlmResponse> {
+    if (!this.apiKey || this.apiKey.trim().length === 0) {
+      throw new LlmProviderNotConfiguredError(
+        "LLM_PROVIDER_NOT_CONFIGURED: No live LLM API key is configured for this organization. Configure an API key in AI Swarm Settings (/agents) or set OPENROUTER_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY on the server."
+      );
+    }
     const payload: Record<string, any> = {
       model: this.model,
       messages: messages.map((m) => {
@@ -919,7 +976,8 @@ function maskApiKey(apiKey: string): string | undefined {
   return `${apiKey.slice(0, 4)}...${apiKey.slice(-4)}`;
 }
 
-function buildInitialRuntimeState(): InternalLlmRuntimeState {
+function buildInitialRuntimeState(companyId?: string): InternalLlmRuntimeState {
+  const allowSimulation = isSimulationAllowedForTenant(companyId);
   const apiKey =
     process.env.OPENROUTER_API_KEY ||
     process.env.LLM_API_KEY ||
@@ -927,17 +985,26 @@ function buildInitialRuntimeState(): InternalLlmRuntimeState {
     process.env.OPENAI_API_KEY ||
     "";
 
-  const envProvider = process.env.LLM_PROVIDER;
+  const envProvider = process.env.LLM_PROVIDER?.trim();
+  const nonSimEnvProvider =
+    envProvider && envProvider.toLowerCase() !== "simulation" ? envProvider : undefined;
+
   const provider =
-    envProvider ||
+    nonSimEnvProvider ||
     (process.env.OPENROUTER_API_KEY
       ? "openrouter"
+      : process.env.GEMINI_API_KEY
+      ? "gemini"
       : apiKey
       ? "openai"
-      : "simulation");
+      : allowSimulation
+      ? "simulation"
+      : "openrouter");
 
   const mode: LlmRuntimeMode =
-    provider === "simulation" || !apiKey ? "simulation" : "live";
+    allowSimulation && (envProvider?.toLowerCase() === "simulation" || !apiKey)
+      ? "simulation"
+      : "live";
 
   const baseUrl = (
     process.env.OPENROUTER_BASE_URL ||
@@ -999,7 +1066,7 @@ function getOrCreateTenantEntry(companyId?: string): TenantRuntimeEntry {
   let entry = tenantRuntimeMap.get(key);
   if (!entry) {
     entry = {
-      state: buildInitialRuntimeState(),
+      state: buildInitialRuntimeState(key),
       engine: null,
     };
     tenantRuntimeMap.set(key, entry);
@@ -1131,7 +1198,7 @@ function getOrCreateActiveLiveEngine(companyId?: string): UniversalOpenAiCompati
 
 export function resolveActiveRuntimeEngine(companyId?: string): ILlmEngine {
   const entry = getOrCreateTenantEntry(companyId);
-  if (entry.state.mode === "simulation") {
+  if (entry.state.mode === "simulation" && isSimulationAllowedForTenant(companyId)) {
     return sharedSimulationEngine;
   }
   return getOrCreateActiveLiveEngine(companyId);
@@ -1163,13 +1230,19 @@ function normalizeLlmRuntimeMode(mode: LlmRuntimeModeInput): LlmRuntimeMode {
  */
 export function getLlmRuntimeConfig(companyId?: string): LlmRuntimeConfig {
   const { state } = getOrCreateTenantEntry(companyId);
+  const simulationAllowed = isSimulationAllowedForTenant(companyId);
+  const effectiveMode: LlmRuntimeMode = simulationAllowed ? state.mode : "live";
+  const effectiveProvider =
+    !simulationAllowed && state.provider === "simulation" ? "openrouter" : state.provider;
   return {
-    mode: state.mode,
-    provider: state.provider,
+    mode: effectiveMode,
+    provider: effectiveProvider,
     baseUrl: state.baseUrl,
     model: state.model,
     hasApiKey: state.apiKey.length > 0,
     maskedApiKey: maskApiKey(state.apiKey),
+    simulationAllowed,
+    configured: effectiveMode === "simulation" ? true : state.apiKey.length > 0,
   };
 }
 
@@ -1202,6 +1275,14 @@ export function setLlmRuntimeConfig(
   }
 
   const normalizedMode = normalizeLlmRuntimeMode(update.mode);
+  if (
+    (normalizedMode === "simulation" || update.provider?.trim().toLowerCase() === "simulation") &&
+    !isSimulationAllowedForTenant(companyId)
+  ) {
+    throw new LlmSimulationForbiddenError(
+      "LLM_SIMULATION_FORBIDDEN: Simulated LLM inference is restricted to the seeded demo organization and cannot be enabled for real organizations."
+    );
+  }
   entry.state.mode = normalizedMode;
 
   if (update.provider !== undefined) {
@@ -1255,6 +1336,7 @@ export function updateRuntimeConfig(
  */
 export async function testLlmConnection(companyId?: string): Promise<{
   ok: boolean;
+  errorCode?: string;
   mode: LlmRuntimeMode;
   provider: string;
   model: string;
@@ -1264,7 +1346,7 @@ export async function testLlmConnection(companyId?: string): Promise<{
   const startedAt = Date.now();
   const cfg = getLlmRuntimeConfig(companyId);
 
-  if (cfg.mode === "simulation") {
+  if (cfg.mode === "simulation" && cfg.simulationAllowed) {
     try {
       await sharedSimulationEngine.chatCompletion([
         { role: "user", content: "Health check ping" },
@@ -1294,11 +1376,13 @@ export async function testLlmConnection(companyId?: string): Promise<{
     if (!cfg.hasApiKey) {
       return {
         ok: false,
+        errorCode: "LLM_PROVIDER_NOT_CONFIGURED",
         mode: "live",
         provider: cfg.provider,
         model: cfg.model,
         latencyMs: Date.now() - startedAt,
-        message: "Missing API key for live LLM provider.",
+        message:
+          "LLM_PROVIDER_NOT_CONFIGURED: No live LLM API key is configured for this organization. Configure a provider key in AI Swarm Settings or server .env.",
       };
     }
 
@@ -1422,9 +1506,18 @@ export function createLlmEngine(
 
   const provider =
     configOrCompanyId.provider ||
-    (state.mode === "simulation" ? "simulation" : state.provider);
+    (state.mode === "simulation" && isSimulationAllowedForTenant(companyId)
+      ? "simulation"
+      : state.provider === "simulation" && !isSimulationAllowedForTenant(companyId)
+      ? "openrouter"
+      : state.provider);
 
   if (provider === "simulation") {
+    if (!isSimulationAllowedForTenant(companyId)) {
+      throw new LlmSimulationForbiddenError(
+        "LLM_SIMULATION_FORBIDDEN: Simulated LLM inference is restricted to the seeded demo organization and cannot be used for real organizations."
+      );
+    }
     return new DeterministicSimulatedLlmEngine();
   }
 

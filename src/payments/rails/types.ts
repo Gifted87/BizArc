@@ -1,4 +1,5 @@
 export type PaymentRailType =
+  | "CIRCLE_DEVELOPER_CONTROLLED"
   | "DISBURSAL_VAULT"
   | "MODULAR_SESSION_KEY"
   | "ERC3009_AUTHORIZATION"
@@ -44,6 +45,7 @@ export interface UniversalDisbursalIntent {
   requireThreeWayMatch?: boolean;
   sessionKeyId?: string;
   sprsRequestId?: string;
+  companyId?: string;
 }
 
 export interface UniversalDisbursalExecutionResult {

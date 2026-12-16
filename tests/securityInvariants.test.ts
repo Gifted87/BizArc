@@ -17,6 +17,13 @@ import {
   generateTotpSecret,
   verifyTotpCode,
 } from "../src/security/totp.js";
+import {
+  executeLlmCall,
+  getLlmRuntimeConfig,
+  LlmProviderNotConfiguredError,
+  LlmSimulationForbiddenError,
+  setLlmRuntimeConfig,
+} from "../src/llm/llmEngine.js";
 
 describe("Security Invariants", () => {
   afterEach(() => {
@@ -162,6 +169,52 @@ describe("Security Invariants", () => {
       const wrongNumeric = currentCode === "000000" ? "999999" : "000000";
       expect(verifyTotpCode(secret, wrongNumeric, 1, nowMs)).toBe(false);
       expect(verifyTotpCode(secret, "abcdef", 1, nowMs)).toBe(false);
+    });
+  });
+
+  describe("LLM Simulation Gating (Real vs Demo Tenant)", () => {
+    it("forces live mode & rejects simulation for real/new tenants while allowing demo toggle on org_halcyon", async () => {
+      const prevNodeEnv = process.env.NODE_ENV;
+      const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+      const prevLlm = process.env.LLM_API_KEY;
+      const prevGemini = process.env.GEMINI_API_KEY;
+      const prevOpenAi = process.env.OPENAI_API_KEY;
+
+      process.env.NODE_ENV = "production";
+      delete process.env.OPENROUTER_API_KEY;
+      delete process.env.LLM_API_KEY;
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.OPENAI_API_KEY;
+
+      const realTenant = `org_real_acme_${Date.now()}`;
+      try {
+        const realCfg = getLlmRuntimeConfig(realTenant);
+        expect(realCfg.mode).toBe("live");
+        expect(realCfg.simulationAllowed).toBe(false);
+        expect(realCfg.configured).toBe(false);
+
+        expect(() => setLlmRuntimeConfig({ mode: "simulation" }, realTenant)).toThrow(
+          LlmSimulationForbiddenError
+        );
+
+        await expect(
+          executeLlmCall([{ role: "user", content: "hi" }], undefined, undefined, realTenant)
+        ).rejects.toBeInstanceOf(LlmProviderNotConfiguredError);
+
+        const demoCfg = getLlmRuntimeConfig("org_halcyon");
+        expect(demoCfg.simulationAllowed).toBe(true);
+        const liveDemo = setLlmRuntimeConfig({ mode: "live" }, "org_halcyon");
+        expect(liveDemo.mode).toBe("live");
+        expect(liveDemo.simulationAllowed).toBe(true);
+        const simDemo = setLlmRuntimeConfig({ mode: "simulation" }, "org_halcyon");
+        expect(simDemo.mode).toBe("simulation");
+      } finally {
+        process.env.NODE_ENV = prevNodeEnv;
+        if (prevOpenRouter !== undefined) process.env.OPENROUTER_API_KEY = prevOpenRouter;
+        if (prevLlm !== undefined) process.env.LLM_API_KEY = prevLlm;
+        if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+        if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
+      }
     });
   });
 });

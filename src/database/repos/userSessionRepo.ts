@@ -62,7 +62,8 @@ export class UserSessionRepo {
         u.email as u_email, u.password_hash as u_password_hash, u.full_name as u_full_name,
         u.avatar_url as u_avatar_url, u.phone_number as u_phone_number,
         u.is_system_admin as u_is_system_admin, u.mfa_enabled as u_mfa_enabled,
-        u.status as u_status, u.created_at as u_created_at,
+        u.status as u_status, u.email_verified as u_email_verified,
+        u.email_verified_at as u_email_verified_at, u.created_at as u_created_at,
         t.name as t_name, t.slug as t_slug, t.legal_name as t_legal_name,
         t.country as t_country, t.status as t_status, t.settings as t_settings,
         t.created_at as t_created_at,
@@ -74,6 +75,7 @@ export class UserSessionRepo {
       WHERE s.token_hash = $1
         AND s.expires_at > NOW()
         AND u.status = 'ACTIVE'
+        AND u.email_verified = TRUE
         AND t.status != 'SUSPENDED'
         AND m.status = 'ACTIVE'
       LIMIT 1;
@@ -104,6 +106,8 @@ export class UserSessionRepo {
       is_system_admin: row.u_is_system_admin,
       mfa_enabled: row.u_mfa_enabled,
       status: row.u_status,
+      email_verified: row.u_email_verified,
+      email_verified_at: row.u_email_verified_at,
       created_at: row.u_created_at,
     };
 

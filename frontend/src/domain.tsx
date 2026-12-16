@@ -66,6 +66,7 @@ export const ActorTag = ({ autonomous }: { autonomous: boolean }) =>
   );
 
 export const RAIL_LABEL: Record<T.PaymentRail, string> = {
+  CIRCLE_DEVELOPER_CONTROLLED: "Circle managed wallet (Arc USDC)",
   DISBURSAL_VAULT: "Disbursal vault",
   MODULAR_SESSION_KEY: "Session key",
   ERC3009_AUTHORIZATION: "Signed authorization",
@@ -774,50 +775,27 @@ export function RailPicker({
   sub?: T.FiatSubMethod;
   onChange: (r: T.PaymentRail, s?: T.FiatSubMethod) => void;
 }) {
-  const info: Record<T.PaymentRail, string> = {
-    DISBURSAL_VAULT: "Onchain, from your accounts. Best for most vendors.",
-    MODULAR_SESSION_KEY: "Agent pays inside a set limit, no approval each cycle.",
-    ERC3009_AUTHORIZATION: "Gasless transfer from a signed authorization.",
-    GATEWAY_X402: "Tiny pay-per-call charges for APIs and data.",
-    FIAT_PAYOUT: "Wire, ACH, card, SEPA or SWIFT to a bank.",
-  };
-
   return (
     <div style={{ display: "grid", gap: 12 }}>
       <fieldset className="bz-rails">
         <legend className="bz-hint" style={{ marginBottom: 8 }}>
-          How should this vendor be paid?
+          Automatic payments are sent from your Circle managed account wallet.
         </legend>
-        {(Object.keys(RAIL_LABEL) as T.PaymentRail[]).map(r => (
+        {(["CIRCLE_DEVELOPER_CONTROLLED"] as T.PaymentRail[]).map(r => (
           <label key={r} className="bz-rail">
             <input
               type="radio"
               name="rail"
               checked={rail === r}
-              onChange={() => onChange(r, r === "FIAT_PAYOUT" ? sub ?? "FEDWIRE" : undefined)}
+              onChange={() => onChange(r)}
             />
             <strong>{RAIL_LABEL[r]}</strong>
             <span className="bz-muted" style={{ fontSize: "0.85rem" }}>
-              {info[r]}
+              {"Circle signs and submits the USDC payout on Arc L1. Funding methods are managed separately."}
             </span>
           </label>
         ))}
       </fieldset>
-      {rail === "FIAT_PAYOUT" && (
-        <Field label="Bank Transfer Method">
-          {id => (
-            <Select
-              id={id}
-              value={sub ?? "FEDWIRE"}
-              onChange={s => onChange(rail, s)}
-              options={(Object.keys(FIAT_LABEL) as T.FiatSubMethod[]).map(s => ({
-                value: s,
-                label: FIAT_LABEL[s],
-              }))}
-            />
-          )}
-        </Field>
-      )}
     </div>
   );
 }

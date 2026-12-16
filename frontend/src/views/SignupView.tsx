@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { Sun, Moon, Building2, ArrowRight } from "lucide-react";
+import { Sun, Moon, Building2, ArrowRight, Eye, EyeOff } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { useTheme } from "../context/ThemeContext";
 import { Button, Field, TextInput, Banner, Badge } from "../primitives";
@@ -14,6 +14,9 @@ export function SignupView() {
   const [email, setEmail] = useState("");
   const [companyName, setCompanyName] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -22,6 +25,10 @@ export function SignupView() {
     setError(null);
     if (password.length < 8) {
       setError("Password must be at least 8 characters.");
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError("Passwords do not match.");
       return;
     }
     setLoading(true);
@@ -36,7 +43,10 @@ export function SignupView() {
         setError(res.error || "Could not create workspace. Please verify your details and try again.");
         return;
       }
-      navigate("/onboarding", { replace: true });
+      navigate(`/verify-email?email=${encodeURIComponent(email.trim())}`, {
+        replace: true,
+        state: { deliveryFailed: res.verificationEmailSent === false },
+      });
     } catch (err: any) {
       setError(err?.message || "Could not create workspace. Please verify your details and try again.");
     } finally {
@@ -196,16 +206,55 @@ export function SignupView() {
 
             <Field label="Password" hint="Minimum 8 characters">
               {(id) => (
-                <TextInput
-                  id={id}
-                  type="password"
-                  autoComplete="new-password"
-                  required
-                  minLength={8}
-                  placeholder="Create a strong password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                />
+                <div style={{ position: "relative" }}>
+                  <TextInput
+                    id={id}
+                    type={showPassword ? "text" : "password"}
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    placeholder="Create a strong password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    style={{ paddingRight: 44 }}
+                  />
+                  <button
+                    type="button"
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                    aria-pressed={showPassword}
+                    onClick={() => setShowPassword((visible) => !visible)}
+                    style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", display: "grid", placeItems: "center", padding: 6, border: 0, background: "transparent", color: "var(--ink-2)", cursor: "pointer" }}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              )}
+            </Field>
+
+            <Field label="Confirm Password">
+              {(id) => (
+                <div style={{ position: "relative" }}>
+                  <TextInput
+                    id={id}
+                    type={showConfirmPassword ? "text" : "password"}
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    placeholder="Re-enter your password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    style={{ paddingRight: 44 }}
+                  />
+                  <button
+                    type="button"
+                    aria-label={showConfirmPassword ? "Hide confirmed password" : "Show confirmed password"}
+                    aria-pressed={showConfirmPassword}
+                    onClick={() => setShowConfirmPassword((visible) => !visible)}
+                    style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", display: "grid", placeItems: "center", padding: 6, border: 0, background: "transparent", color: "var(--ink-2)", cursor: "pointer" }}
+                  >
+                    {showConfirmPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
               )}
             </Field>
 

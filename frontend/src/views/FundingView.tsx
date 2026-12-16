@@ -97,62 +97,72 @@ const RAIL_CARDS: Array<{
 }> = [
   {
     id: "directArcUsdc",
-    title: "Direct Arc USDC",
-    subtitle: "Native L1 deposit",
-    badge: "<1s finality",
+    title: "Send USDC",
+    subtitle: "Transfer from a wallet",
+    badge: "Fast",
     icon: ArrowDownToLine,
   },
   {
     id: "cctpBridge",
-    title: "CCTP Bridge",
-    subtitle: "Burn & mint cross-chain",
-    badge: "Zero slippage",
+    title: "Transfer from another network",
+    subtitle: "Move USDC between networks",
+    badge: "USDC transfer",
     icon: Globe,
   },
   {
     id: "circleMintWireAch",
-    title: "Circle Mint Wire / ACH",
-    subtitle: "Institutional bank rail",
-    badge: "FedWire · ACH",
+    title: "Bank transfer",
+    subtitle: "Send a wire or ACH payment",
+    badge: "Wire � ACH",
     icon: Building2,
   },
   {
     id: "cardApplePay",
-    title: "Card / Apple Pay",
-    subtitle: "Instant fiat on-ramp",
+    title: "Pay by card or Apple Pay",
+    subtitle: "Pay by card or Apple Pay",
     badge: "USD · EUR",
     icon: CreditCard,
   },
   {
     id: "crossAssetSwap",
-    title: "Cross-Asset Swap",
-    subtitle: "ETH / WBTC / EURC → USDC",
-    badge: "Live quote",
+    title: "Convert to USDC",
+    subtitle: "Convert supported tokens to USDC",
+    badge: "Preview first",
     icon: Repeat,
   },
   {
     id: "internalRebalance",
-    title: "Internal Rebalance",
-    subtitle: "Move between pools",
+    title: "Move between accounts",
+    subtitle: "Transfer money inside your organization",
     badge: "Instant",
     icon: ArrowLeftRight,
   },
   {
     id: "testnetFaucet",
-    title: "Arc Testnet Faucet",
-    subtitle: "Sandbox liquidity top-up",
-    badge: "Chain 5042002",
+    title: "Get test USDC",
+    subtitle: "For testing only",
+    badge: "Test funds",
     icon: Droplets,
   },
 ];
 
 const CCTP_CHAINS = [
-  { value: "Ethereum Sepolia", label: "Ethereum Sepolia (Domain 0)" },
-  { value: "Base Sepolia", label: "Base Sepolia (Domain 6)" },
-  { value: "Arbitrum Sepolia", label: "Arbitrum Sepolia (Domain 3)" },
-  { value: "Optimism Sepolia", label: "Optimism Sepolia (Domain 2)" },
-  { value: "Polygon Amoy", label: "Polygon Amoy (Domain 7)" },
+  { value: "Ethereum Sepolia", label: "Ethereum Sepolia" },
+  { value: "Base Sepolia", label: "Base Sepolia" },
+  { value: "Arbitrum Sepolia", label: "Arbitrum Sepolia" },
+  { value: "Optimism Sepolia", label: "Optimism Sepolia" },
+  { value: "Polygon Amoy", label: "Polygon Amoy" },
 ];
+
+const FUNDING_METHOD_LABELS: Record<string, string> = {
+  DIRECT_ARC_USDC: "Send USDC",
+  CCTP_BRIDGE: "Transfer from another network",
+  CIRCLE_MINT_WIRE_ACH: "Bank transfer",
+  CARD_APPLE_PAY: "Card or Apple Pay",
+  CROSS_ASSET_SWAP: "Convert to USDC",
+  INTERNAL_REBALANCE: "Transfer between accounts",
+  TESTNET_FAUCET: "Test USDC",
+};
 
 const SWAP_SOURCE_CHAINS = [
   { value: "Ethereum", label: "Ethereum" },
@@ -264,7 +274,7 @@ function DeterministicAddressQr({ address }: { address: string }) {
           color: "#44554d",
         }}
       >
-        ARC L1 · 5042002
+        Arc Testnet
       </span>
     </div>
   );
@@ -431,13 +441,13 @@ export function FundingView() {
         }),
       });
       if (!res.success) {
-        setCctpError(res.error || "Failed to fetch CCTP bridge quote.");
+        setCctpError(res.error || "Could not prepare transfer details.");
       } else {
         const quote = res.quote ?? res.data?.quote ?? res.data ?? res;
         setCctpQuote(quote);
       }
     } catch (err: any) {
-      setCctpError(err?.message || "Network error requesting CCTP quote.");
+      setCctpError(err?.message || "Could not connect to prepare the transfer.");
     } finally {
       setCctpLoading(false);
     }
@@ -502,13 +512,13 @@ export function FundingView() {
         }),
       });
       if (!res.success) {
-        setCardError(res.error || "Could not initialize Circle on-ramp session.");
+        setCardError(res.error || "Could not start card checkout.");
       } else {
         setCardSession(res.session ?? res.data ?? res);
         await loadFundingOptions(selectedAccountId);
       }
     } catch (err: any) {
-      setCardError(err?.message || "Network error launching on-ramp.");
+      setCardError(err?.message || "Could not connect to start checkout.");
     } finally {
       setCardBusy(false);
     }
@@ -561,7 +571,7 @@ export function FundingView() {
     if (Number(rebalanceAmount) > 500) {
       setRebalanceFeedback({
         tone: "danger",
-        msg: "Transfers above $500 USDC require an EIP-712 Officer signature. Use the Transfers & Swaps view to sign and submit.",
+        msg: "Transfers above $500 require officer approval. Open the transfer review to continue.",
       });
       return;
     }
@@ -633,10 +643,10 @@ export function FundingView() {
   const sessionColumns: Column<FundingSession>[] = [
     {
       key: "rail",
-      header: "Funding Rail",
+      header: "Method",
       render: (s) => (
         <div>
-          <strong>{(s.rail || "DEPOSIT").replace(/_/g, " ")}</strong>
+          <strong>{FUNDING_METHOD_LABELS[(s.rail || "").toUpperCase()] || (s.rail || "Deposit").replace(/_/g, " ")}</strong>
           <div className="bz-faint" style={{ fontSize: "0.78rem" }}>
             {s.accountId}
           </div>
@@ -694,15 +704,15 @@ export function FundingView() {
     accounts.length > 0
       ? accounts.map((a) => ({
           value: a.accountId,
-          label: `${a.name} (${formatUsdc(a.liquidUsdc, { symbol: true })} liquid)`,
+          label: `${a.name} (${formatUsdc(a.liquidUsdc, { symbol: true })} cash)`,
         }))
-      : [{ value: "", label: "No operating accounts available" }];
+      : [{ value: "", label: "No accounts available" }];
 
   const otherAccountOptions = accounts
     .filter((a) => a.accountId !== selectedAccountId)
     .map((a) => ({
       value: a.accountId,
-      label: `${a.name} (${formatUsdc(a.liquidUsdc, { symbol: true })} liquid)`,
+      label: `${a.name} (${formatUsdc(a.liquidUsdc, { symbol: true })} cash)`,
     }));
 
   const estimatedOut =
@@ -727,12 +737,12 @@ export function FundingView() {
         <div>
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
             <h2 style={{ font: "600 var(--fs-4)/1.1 var(--font-figure)", margin: 0 }}>
-              7-Rail Treasury Funding Hub
+              Add money to an account
             </h2>
-            <Badge tone="liquid">Arc L1 · 5042002</Badge>
+              <Badge tone="liquid">Network: Arc Testnet</Badge>
           </div>
           <p className="bz-muted" style={{ margin: 0, maxWidth: "72ch" }}>
-            Fund your operating accounts via native Arc USDC, Circle CCTP cross-chain bridges, Circle Mint FedWire/ACH, Card/Apple Pay on-ramps, cross-asset swaps, internal pool rebalances, or the official Circle Arc Testnet faucet.
+              Choose how to add money to your account.
           </p>
         </div>
 
@@ -748,7 +758,7 @@ export function FundingView() {
             }}
           >
             <span className="bz-faint" style={{ fontSize: "0.72rem", textTransform: "uppercase" }}>
-              Total Liquid Cash
+              Total available cash
             </span>
             <span className="bz-fig" style={{ fontSize: "1.1rem", fontWeight: 600, color: "var(--liquid)" }}>
               {formatUsdc(totalLiquid || "0.00", { symbol: true })}
@@ -763,19 +773,18 @@ export function FundingView() {
             loading={loadingOptions}
           >
             <RefreshCw size={14} style={{ marginRight: 6 }} />
-            Refresh Rails
+            Refresh
           </Button>
         </div>
       </header>
 
       {/* Target Account Selector Bar */}
       <Panel
-        title="Destination Operating Account"
+        title="Which account are you adding money to?"
         actions={
           selectedAccount && (
             <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <Badge tone="liquid">Liquid: {formatUsdc(selectedAccount.liquidUsdc, { symbol: true })}</Badge>
-              <Badge tone="invested">USYC: {formatUsdc(selectedAccount.investedUsyc, { symbol: true })}</Badge>
+              <Badge tone="liquid">Cash: {formatUsdc(selectedAccount.liquidUsdc, { symbol: true })}</Badge>
             </div>
           )
         }
@@ -789,8 +798,8 @@ export function FundingView() {
           }}
         >
           <Field
-            label="Select Account to Fund"
-            hint="All 7 rails below automatically bind to this account's Arc wallet and tracking memo."
+            label="Account"
+            hint="Choose an option below to add money to this account."
           >
             {(id) => (
               <Select
@@ -821,29 +830,29 @@ export function FundingView() {
             }}
           >
             <span className="bz-muted" style={{ fontSize: "0.85rem" }}>
-              Arc Deposit Address:
+              Deposit address:
             </span>
             {loadingOptions ? (
               <Skeleton w={180} h={18} />
             ) : depositAddress ? (
               <CopyChip value={depositAddress} label="Arc deposit address" />
             ) : (
-              <span className="bz-faint">Provisioned on first funding or onboarding</span>
+              <span className="bz-faint">Your address will appear after account setup</span>
             )}
           </div>
         </div>
       </Panel>
 
       {optionsError && (
-        <Banner tone="gate" title="Funding Rail Metadata Notice">
+        <Banner tone="gate" title="Funding setup notice">
           {optionsError} Interactive funding actions remain available.
         </Banner>
       )}
 
-      {/* 7-Rail Selector Strip */}
+      {/* Funding method selector */}
       <div
         role="tablist"
-        aria-label="Funding rails"
+        aria-label="Ways to add money"
         style={{
           display: "grid",
           gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))",
@@ -903,8 +912,8 @@ export function FundingView() {
       {/* Active Rail Detail Workspace */}
       {activeRail === "directArcUsdc" && (
         <Panel
-          title="Rail 1: Direct Arc L1 Native USDC Deposit"
-          actions={<Badge tone="auto">Sub-second Finality</Badge>}
+          title="Send USDC to this account"
+          actions={<Badge tone="auto">Fast</Badge>}
         >
           <div
             style={{
@@ -917,17 +926,15 @@ export function FundingView() {
             <DeterministicAddressQr address={depositAddress} />
 
             <div style={{ display: "grid", gap: 14 }}>
-              <Banner tone="liquid" title="Native USDC Gas & Deterministic Finality">
-                Send native USDC on <strong>Arc Testnet (Chain ID 5042002)</strong> directly to the address below. Deposits are indexed automatically and credit your account's liquid balance (B_L) within 1 second.
+              <Banner tone="liquid" title="Send USDC to the address below">
+                Send USDC on <strong>Arc Testnet</strong>. BizArc detects the deposit and updates this account's balance after it is confirmed.
               </Banner>
 
               <dl className="bz-kv">
                 <dt>Network</dt>
                 <dd>{fundingOptions?.network || "Arc Testnet"}</dd>
-                <dt>Chain ID</dt>
-                <dd className="bz-hash">{fundingOptions?.chainId || 5042002}</dd>
-                <dt>Asset</dt>
-                <dd>USDC (Native Gas Token · 6 decimals)</dd>
+                <dt>Currency</dt>
+                <dd>USDC</dd>
                 <dt>Deposit Address</dt>
                 <dd>
                   {depositAddress ? (
@@ -935,12 +942,6 @@ export function FundingView() {
                   ) : (
                     <span className="bz-faint">Not yet assigned</span>
                   )}
-                </dd>
-                <dt>Finality SLA</dt>
-                <dd>
-                  <Badge tone="auto">
-                    {fundingOptions?.rails?.directArcUsdc?.finality || "Malachite BFT · <1s"}
-                  </Badge>
                 </dd>
               </dl>
             </div>
@@ -950,12 +951,12 @@ export function FundingView() {
 
       {activeRail === "cctpBridge" && (
         <Panel
-          title="Rail 2: Circle CCTP Cross-Chain USDC Bridge"
-          actions={<Badge tone="info">Native Burn & Mint</Badge>}
+          title="Transfer USDC from another network"
+          actions={<Badge tone="info">USDC transfer</Badge>}
         >
           <div style={{ display: "grid", gap: 18 }}>
             <p className="bz-muted" style={{ margin: 0, maxWidth: "70ch" }}>
-              Bridge native USDC from supported EVM chains onto Arc Testnet using Circle's Cross-Chain Transfer Protocol (CCTP) with zero liquidity-pool slippage.
+              Move USDC from another supported network into this account. Review the estimated fee and arrival time before continuing.
             </p>
 
             <div
@@ -966,7 +967,7 @@ export function FundingView() {
                 maxWidth: 720,
               }}
             >
-              <Field label="Source Chain">
+              <Field label="Current network">
                 {(id) => (
                   <Select
                     id={id}
@@ -977,7 +978,7 @@ export function FundingView() {
                 )}
               </Field>
 
-              <Field label="Bridge Amount (USDC)">
+              <Field label="Amount to transfer (USDC)">
                 {(id, d) => (
                   <UsdcInput
                     id={id}
@@ -991,12 +992,12 @@ export function FundingView() {
 
             <div style={{ display: "flex", gap: 10 }}>
               <Button onClick={handleGetCctpQuote} loading={cctpLoading}>
-                Get CCTP Quote
+                Preview transfer
               </Button>
             </div>
 
             {cctpError && (
-              <Banner tone="danger" title="CCTP Quote Error">
+              <Banner tone="danger" title="Could not preview transfer">
                 {cctpError}
               </Banner>
             )}
@@ -1013,29 +1014,24 @@ export function FundingView() {
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                  <strong>Live CCTP Route Quote</strong>
-                  <Badge tone="auto">{cctpQuote.bridgeProtocol || "Circle CCTP v2"}</Badge>
+                  <strong>Transfer details</strong>
                 </div>
 
                 <dl className="bz-kv">
-                  <dt>Quote ID</dt>
-                  <dd><CopyChip value={cctpQuote.quoteId} label="quote ID" /></dd>
-                  <dt>Route</dt>
-                  <dd>
-                    {cctpQuote.sourceChain} (Domain {cctpQuote.sourceDomain}) → {cctpQuote.destinationChain} (Domain {cctpQuote.destinationDomain})
-                  </dd>
-                  <dt>Bridge Fee</dt>
+                  <dt>From</dt>
+                  <dd>{cctpQuote.sourceChain}</dd>
+                  <dt>To</dt>
+                  <dd>{cctpQuote.destinationChain}</dd>
+                  <dt>Estimated fee</dt>
                   <dd className="bz-fig">{formatUsdc(String(cctpQuote.feeUsdc ?? "0.00"), { symbol: true })}</dd>
-                  <dt>Estimated Receive</dt>
+                  <dt>Estimated amount received</dt>
                   <dd className="bz-fig" style={{ color: "var(--auto)", fontWeight: 600 }}>
                     {formatUsdc(String(cctpQuote.estimatedReceiveUsdc ?? cctpQuote.amountUsdc), { symbol: true })}
                   </dd>
-                  <dt>Estimated Finality</dt>
+                  <dt>Estimated arrival</dt>
                   <dd>~{cctpQuote.etaSeconds} seconds</dd>
-                  <dt>Destination Deposit Address</dt>
-                  <dd><CopyChip value={cctpQuote.depositAddress} label="CCTP deposit address" /></dd>
-                  <dt>Quote Expires</dt>
-                  <dd>{cctpQuote.expiresAt ? new Date(cctpQuote.expiresAt).toLocaleString() : "15 minutes"}</dd>
+                  <dt>Deposit address</dt>
+                  <dd><CopyChip value={cctpQuote.depositAddress} label="deposit address" /></dd>
                 </dl>
               </div>
             )}
@@ -1045,7 +1041,7 @@ export function FundingView() {
 
       {activeRail === "circleMintWireAch" && (
         <Panel
-          title="Rail 3: Circle Mint Institutional Wire & ACH"
+          title="Add money by bank transfer"
           actions={<Badge tone="info">1:1 USD → USDC</Badge>}
         >
           <div
@@ -1057,17 +1053,17 @@ export function FundingView() {
           >
             {/* Bank Settlement Instructions */}
             <div style={{ display: "grid", gap: 14, alignContent: "start" }}>
-              <h4 style={{ margin: 0 }}>Bank Settlement Instructions</h4>
+              <h4 style={{ margin: 0 }}>Bank transfer details</h4>
               {wireDetails?.configured && wireDetails?.routingNumber && wireDetails?.accountNumber ? (
                 <>
                   <p className="bz-muted" style={{ margin: 0, fontSize: "0.88rem" }}>
-                    Include the exact tracking memo below on your FedWire or ACH transfer so Circle Mint automatically routes minted USDC to <strong>{selectedAccount?.name || selectedAccountId}</strong>.
+                    Include the reference below with your wire or ACH payment so we can credit <strong>{selectedAccount?.name || selectedAccountId}</strong>.
                   </p>
 
                   <dl className="bz-kv">
-                    <dt>Beneficiary Bank</dt>
-                    <dd>{wireDetails.bankName || "Circle Mint Settlement"}</dd>
-                    <dt>ABA Routing Number</dt>
+                    <dt>Receiving bank</dt>
+                    <dd>{wireDetails.bankName || "Bank transfer account"}</dd>
+                    <dt>Routing number</dt>
                     <dd>
                       <CopyChip value={wireDetails.routingNumber} label="routing number" />
                     </dd>
@@ -1083,7 +1079,7 @@ export function FundingView() {
                         </dd>
                       </>
                     )}
-                    <dt>Required Tracking Memo</dt>
+                    <dt>Payment reference</dt>
                     <dd>
                       <CopyChip value={trackingMemo} label="wire tracking memo" />
                     </dd>
@@ -1091,13 +1087,13 @@ export function FundingView() {
                 </>
               ) : (
                 <div style={{ display: "grid", gap: 12 }}>
-                  <Banner tone="gate" title="Commercial Wire &amp; ACH Banking Not Configured">
+                  <Banner tone="gate" title="Bank transfers are not set up yet">
                     {wireDetails?.configurationNotice ||
-                      "Set CIRCLE_MINT_FEDWIRE_ROUTING and CIRCLE_MINT_FEDWIRE_ACCOUNT on the backend server to display institutional wire settlement instructions. Never send funds without verified banking coordinates."}
+                      "Bank transfer details are not available yet. Contact your administrator to set them up."}
                   </Banner>
                   {selectedAccountId && (
                     <dl className="bz-kv">
-                      <dt>Account Tracking Memo</dt>
+                      <dt>Payment reference</dt>
                       <dd>
                         <CopyChip value={trackingMemo} label="wire tracking memo" />
                       </dd>
@@ -1107,7 +1103,7 @@ export function FundingView() {
               )}
             </div>
 
-            {/* Reconcile Incoming Wire Form */}
+            {/* Confirm incoming bank deposit */}
             <form
               onSubmit={handleReconcileWire}
               style={{
@@ -1121,11 +1117,10 @@ export function FundingView() {
               }}
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <h4 style={{ margin: 0 }}>Reconcile Incoming Wire</h4>
-                <Badge tone="liquid">Settlement Trigger</Badge>
+                <h4 style={{ margin: 0 }}>Confirm a bank deposit</h4>
               </div>
 
-              <Field label="Settled Wire Amount (USDC)">
+              <Field label="Deposit amount (USDC)">
                 {(id, d) => (
                   <UsdcInput
                     id={id}
@@ -1136,11 +1131,11 @@ export function FundingView() {
                 )}
               </Field>
 
-              <Field label="FedWire / IMAD Reference" hint="Optional; auto-generated if left blank.">
+              <Field label="Bank reference (optional)">
                 {(id) => (
                   <TextInput
                     id={id}
-                    placeholder="e.g. IMAD-20261206-004819"
+                    placeholder="Reference from your bank"
                     value={wireRef}
                     onChange={(e) => setWireRef(e.target.value)}
                   />
@@ -1158,14 +1153,14 @@ export function FundingView() {
               </Field>
 
               {wireFeedback && (
-                <Banner tone={wireFeedback.tone} title={wireFeedback.tone === "auto" ? "Wire Reconciled" : "Reconciliation Failed"}>
+                <Banner tone={wireFeedback.tone} title={wireFeedback.tone === "auto" ? "Bank deposit confirmed" : "Could not confirm deposit"}>
                   {wireFeedback.msg}
                 </Banner>
               )}
 
               <div>
                 <Button type="submit" loading={wireBusy}>
-                  Reconcile & Credit USDC
+                  Confirm deposit
                 </Button>
               </div>
             </form>
@@ -1175,12 +1170,12 @@ export function FundingView() {
 
       {activeRail === "cardApplePay" && (
         <Panel
-          title="Rail 4: Corporate Card & Apple Pay On-Ramp"
+          title="Pay by card or Apple Pay"
           actions={<Badge tone="info">Instant Checkout</Badge>}
         >
           <form onSubmit={handleCreateOnramp} style={{ display: "grid", gap: 16, maxWidth: 560 }}>
             <p className="bz-muted" style={{ margin: 0 }}>
-              Fund urgent operating expenses immediately using a corporate Visa/Mastercard or Apple Pay via Circle's fiat on-ramp checkout session.
+              Pay by corporate card or Apple Pay. You will finish payment on a secure checkout page.
             </p>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 140px", gap: 12 }}>
@@ -1212,25 +1207,20 @@ export function FundingView() {
 
             <div>
               <Button type="submit" loading={cardBusy}>
-                Launch Circle On-Ramp Session
+                Continue to checkout
               </Button>
             </div>
 
             {cardError && (
-              <Banner tone="danger" title="On-Ramp Error">
+              <Banner tone="danger" title="Card payment could not start">
                 {cardError}
               </Banner>
             )}
 
             {cardSession && (
-              <Banner tone="auto" title="On-Ramp Checkout Session Ready">
+              <Banner tone="auto" title="Checkout is ready">
                 <div style={{ display: "grid", gap: 8, marginTop: 6 }}>
                   <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    <span>Session ID:</span>
-                    <CopyChip
-                      value={String(cardSession.sessionId || cardSession.id || "sess_onramp")}
-                      label="session ID"
-                    />
                   </div>
                   {cardSession.checkoutUrl && (
                     <div>
@@ -1245,7 +1235,7 @@ export function FundingView() {
                     </div>
                   )}
                   <span className="bz-muted" style={{ fontSize: "0.84rem" }}>
-                    Target Account: {selectedAccount?.name || selectedAccountId} · Status: {cardSession.status || "CREATED"}
+                    Adding money to: {selectedAccount?.name || selectedAccountId}
                   </span>
                 </div>
               </Banner>
@@ -1256,12 +1246,12 @@ export function FundingView() {
 
       {activeRail === "crossAssetSwap" && (
         <Panel
-          title="Rail 5: Cross-Asset Token Swap Estimator"
-          actions={<Badge tone="invested">Multi-Chain → Arc USDC</Badge>}
+          title="Convert supported tokens to USDC"
+          actions={<Badge tone="invested">Preview conversion</Badge>}
         >
           <form onSubmit={handleEstimateSwap} style={{ display: "grid", gap: 16 }}>
             <p className="bz-muted" style={{ margin: 0, maxWidth: "70ch" }}>
-              Convert non-USDC treasury holdings (ETH, WETH, WBTC, EURC, USDT) into native Arc USDC. Preview a live route below or open the full Transfers & Swaps console to execute with slippage controls.
+              Convert a supported token, such as ETH or EURC, into USDC. Review the estimated amount and fee before continuing.
             </p>
 
             <div
@@ -1272,12 +1262,12 @@ export function FundingView() {
                 maxWidth: 760,
               }}
             >
-              <Field label="Source Chain">
+              <Field label="Network your token is on">
                 {(id) => (
                   <Select id={id} value={swapChain} onChange={setSwapChain} options={SWAP_SOURCE_CHAINS} />
                 )}
               </Field>
-              <Field label="Source Asset">
+              <Field label="Token to convert">
                 {(id) => (
                   <Select id={id} value={swapToken} onChange={setSwapToken} options={SWAP_SOURCE_TOKENS} />
                 )}
@@ -1296,10 +1286,10 @@ export function FundingView() {
 
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
               <Button type="submit" loading={swapBusy}>
-                Estimate Arc USDC Output
+                Preview conversion
               </Button>
               <Button variant="secondary" type="button" onClick={() => navigate("/transfers?tab=swap")}>
-                Open Full Swap Execution →
+                Open conversion page →
               </Button>
             </div>
 
@@ -1324,7 +1314,7 @@ export function FundingView() {
                   <dd>
                     {swapAmount} {swapToken} on {swapChain}
                   </dd>
-                  <dt>Estimated Arc USDC Output</dt>
+                  <dt>Estimated USDC received</dt>
                   <dd className="bz-fig" style={{ color: "var(--auto)", fontWeight: 600 }}>
                     {estimatedOut !== null
                       ? formatUsdc(String(estimatedOut), { symbol: true })
@@ -1332,7 +1322,7 @@ export function FundingView() {
                   </dd>
                   {(swapEstimate.exchangeRate !== undefined || swapEstimate.rate !== undefined) && (
                     <>
-                      <dt>Indicative Rate</dt>
+                  <dt>Estimated rate</dt>
                       <dd>{String(swapEstimate.exchangeRate ?? swapEstimate.rate)}</dd>
                     </>
                   )}
@@ -1344,7 +1334,7 @@ export function FundingView() {
                   )}
                   {(swapEstimate.routeAggregator || swapEstimate.aggregator) && (
                     <>
-                      <dt>Liquidity Router</dt>
+                  <dt>Provider</dt>
                       <dd>{swapEstimate.routeAggregator ?? swapEstimate.aggregator}</dd>
                     </>
                   )}
@@ -1357,8 +1347,8 @@ export function FundingView() {
 
       {activeRail === "internalRebalance" && (
         <Panel
-          title="Rail 6: Internal Treasury Pool Rebalance"
-          actions={<Badge tone="auto">Instant Ledger Move</Badge>}
+          title="Move money between accounts"
+          actions={<Badge tone="auto">Internal transfer</Badge>}
         >
           {otherAccountOptions.length === 0 ? (
             <EmptyState
@@ -1369,13 +1359,13 @@ export function FundingView() {
                 </Button>
               }
             >
-              Create at least two operating accounts to rebalance liquidity between departmental pools.
+              Create at least two accounts before making an internal transfer.
             </EmptyState>
           ) : (
             <form onSubmit={handleInternalRebalance} style={{ display: "grid", gap: 16, maxWidth: 580 }}>
               <p className="bz-muted" style={{ margin: 0 }}>
-                Pull surplus liquid USDC from another operating account into{" "}
-                <strong>{selectedAccount?.name || selectedAccountId}</strong>. Transfers up to $500 USDC settle immediately; larger transfers require an EIP-712 Officer signature.
+                Move available USDC from another account into{" "}
+                <strong>{selectedAccount?.name || selectedAccountId}</strong>. Transfers above $500 require officer approval.
               </p>
 
               <Field label="Source Account">
@@ -1400,7 +1390,7 @@ export function FundingView() {
                 )}
               </Field>
 
-              <Field label="Ledger Memo">
+              <Field label="Transfer note (optional)">
                 {(id) => (
                   <TextInput
                     id={id}
@@ -1411,8 +1401,8 @@ export function FundingView() {
               </Field>
 
               {Number(rebalanceAmount) > 500 && (
-                <Banner tone="gate" title="EIP-712 Officer Signature Required (>$500 USDC)">
-                  Transfers exceeding $500 USDC require a cryptographic CFO/Officer wallet signature. Click below to complete signing on the Transfers console.
+                <Banner tone="gate" title="Officer approval required">
+                  Transfers above $500 require an officer to approve them.
                 </Banner>
               )}
 
@@ -1428,7 +1418,7 @@ export function FundingView() {
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
                 {Number(rebalanceAmount) > 500 ? (
                   <Button type="button" onClick={() => navigate("/transfers")}>
-                    Sign & Transfer on Transfers Console →
+                    Review transfer →
                   </Button>
                 ) : (
                   <Button type="submit" loading={rebalanceBusy}>
@@ -1436,7 +1426,7 @@ export function FundingView() {
                   </Button>
                 )}
                 <Button variant="secondary" type="button" onClick={() => navigate("/transfers")}>
-                  Open Full Transfers View
+                  View transfers
                 </Button>
               </div>
             </form>
@@ -1446,34 +1436,31 @@ export function FundingView() {
 
       {activeRail === "testnetFaucet" && (
         <Panel
-          title="Rail 7: Official Circle Arc Testnet Faucet"
+          title="Get test USDC"
           actions={
             <Badge tone="info">
               <Sparkles size={12} style={{ marginRight: 4, verticalAlign: "middle" }} />
-              On-Chain Testnet USDC
+              Test funds
             </Badge>
           }
         >
           <div style={{ display: "grid", gap: 14, maxWidth: 640 }}>
-            <Banner tone="info" title="Live On-Chain Testnet USDC Only">
-              Synthetic ledger minting is disabled. Request real Arc Testnet USDC from
-              Circle&apos;s official faucet directly to your account&apos;s wallet address, then
-              click Refresh On-Chain Balance.
+            <Banner tone="info" title="For testing only">
+              Request free test USDC from Circle&apos;s faucet for this account, then refresh the balance.
             </Banner>
 
             {depositAddress ? (
               <dl className="bz-kv">
                 <dt>Target Account</dt>
                 <dd>{selectedAccount?.name || selectedAccountId}</dd>
-                <dt>Arc L1 Wallet Address (Chain 5042002)</dt>
+                <dt>Account address</dt>
                 <dd>
                   <CopyChip value={depositAddress} label="wallet address" />
                 </dd>
               </dl>
             ) : (
               <Banner tone="gate" title="No Operating Account Selected">
-                Open an operating account in Accounts or Onboarding to get a real Arc L1 wallet
-                address for testnet funding.
+                Create an account first to get an address for test funds.
               </Banner>
             )}
 
@@ -1486,10 +1473,10 @@ export function FundingView() {
                 data-v="primary"
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, textDecoration: "none" }}
               >
-                <ExternalLink size={14} /> Open Official Circle Faucet (faucet.circle.com)
+                <ExternalLink size={14} /> Open Circle&apos;s test funding page
               </a>
               <Button variant="secondary" onClick={() => refreshData()}>
-                <RefreshCw size={14} style={{ marginRight: 6 }} /> Refresh On-Chain Balance
+                <RefreshCw size={14} style={{ marginRight: 6 }} /> Refresh balance
               </Button>
             </div>
           </div>
@@ -1498,11 +1485,11 @@ export function FundingView() {
 
       {/* Recent Deposit Sessions Table */}
       <Panel
-        title="Recent Deposit Sessions"
+        title="Recent deposits"
         actions={
           <span className="bz-faint" style={{ fontSize: "0.82rem", display: "inline-flex", alignItems: "center", gap: 6 }}>
             <ShieldCheck size={14} />
-            Tenant-scoped funding ledger
+            Deposit history
           </span>
         }
       >
@@ -1512,7 +1499,7 @@ export function FundingView() {
           rowKey={(s) => s.id || `${s.rail}-${s.createdAt}`}
           empty={
             <EmptyState title="No funding sessions recorded yet">
-              Use any of the 7 rails above (such as the Arc Testnet Faucet or Wire Reconciliation) to credit this account.
+              Deposits to this account will appear here.
             </EmptyState>
           }
         />

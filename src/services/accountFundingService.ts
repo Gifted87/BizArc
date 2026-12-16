@@ -162,7 +162,7 @@ export class AccountFundingService {
     const sepaSwift = process.env.CIRCLE_MINT_SEPA_SWIFT?.trim() || null;
     const arcChainId = Number(process.env.ARC_CHAIN_ID || 5042002);
     const arcChainName = process.env.ARC_NETWORK || "Arc Testnet";
-    const isCircleCustody = Boolean(account.account_declared_policies?.circleWalletId);
+    const isCircleCustody = Boolean(account.circle_wallet_id);
 
     return {
       accountId,

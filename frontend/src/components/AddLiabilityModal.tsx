@@ -35,7 +35,7 @@ export function AddLiabilityModal({
   );
   const [frequencyCron, setFrequencyCron] = useState("0 0 1 * *");
 
-  const [rail, setRail] = useState<T.PaymentRail>("DISBURSAL_VAULT");
+  const [rail, setRail] = useState<T.PaymentRail>("CIRCLE_DEVELOPER_CONTROLLED");
   const [subMethod, setSubMethod] = useState<T.FiatSubMethod>("FEDWIRE");
   const [payoutAddress, setPayoutAddress] = useState("");
   const [serviceUrl, setServiceUrl] = useState("");

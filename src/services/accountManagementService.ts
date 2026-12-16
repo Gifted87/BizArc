@@ -5,13 +5,18 @@ import { MathRulesQaRepo } from "../database/repos/mathRulesQaRepo.js";
 import { DynamicRecordsService } from "../records/dynamicRecordsService.js";
 import { TenantPolicyManager } from "../config/tenantPolicyManager.js";
 import { CircleWalletService } from "../foundation/wallets/circleWalletService.js";
+import { TenantCircleWalletSetsRepo } from "../database/repos/tenantCircleWalletSetsRepo.js";
 import { AccountRole } from "../types/policy.js";
+import { CentralTreasuryYieldVaultService } from "../contracts/centralTreasuryYieldVaultService.js";
+import { CentralTreasuryYieldVaultABI } from "../contracts/artifacts.js";
+import { ArcTransactionExecutor } from "../foundation/wallets/arcTransactionExecutor.js";
 
 export interface CreateAccountParams {
   accountId: string;
   name: string;
   role: AccountRole;
   walletAddress?: `0x${string}`;
+  walletMode?: "CIRCLE" | "EXTERNAL";
   chainId?: number;
   minOperatingFloorUsdc: number;
   safetyBufferRatio?: number;
@@ -53,7 +58,9 @@ export class AccountManagementService implements IAccountManagementService {
     params: CreateAccountParams
   ): Promise<{ walletAddress: `0x${string}`; circleWalletId?: string; circleWalletSetId?: string }> {
     const rawAddr = typeof params.walletAddress === "string" ? params.walletAddress.trim() : "";
-    if (rawAddr) {
+    const walletMode = params.walletMode ?? "CIRCLE";
+    if (walletMode === "EXTERNAL") {
+      if (!rawAddr) throw new Error("WALLET_ADDRESS_REQUIRED: Provide an external Arc wallet address when external wallet mode is selected.");
       if (!/^0x[a-fA-F0-9]{40}$/.test(rawAddr)) {
         throw new Error(
           "INVALID_WALLET_ADDRESS: Account walletAddress must be a valid 42-character EVM address (0x...)."
@@ -62,10 +69,19 @@ export class AccountManagementService implements IAccountManagementService {
       return { walletAddress: rawAddr.toLowerCase() as `0x${string}` };
     }
 
+    if (walletMode !== "CIRCLE") throw new Error("INVALID_WALLET_MODE: Choose Circle managed or external wallet mode.");
+
     if (this.circleWalletService.isConfigured()) {
+      const blockchain = process.env.CIRCLE_BLOCKCHAIN || "ARC-TESTNET";
+      const walletSetId = await TenantCircleWalletSetsRepo.getOrCreate(
+        companyId,
+        blockchain,
+        () => this.circleWalletService.createWalletSet(`BizArc ${companyId} Treasury Wallets`)
+      );
       const created = await this.circleWalletService.createWallet({
         name: params.name,
         refId: `${companyId}:${params.accountId}`,
+        walletSetId,
       });
       return {
         walletAddress: created.address.toLowerCase() as `0x${string}`,
@@ -75,7 +91,7 @@ export class AccountManagementService implements IAccountManagementService {
     }
 
     throw new Error(
-      "WALLET_ADDRESS_REQUIRED: Connect or enter a valid Arc L1 wallet address (0x...) for this account, or configure CIRCLE_API_KEY and CIRCLE_ENTITY_SECRET to auto-provision Circle Programmable Wallets."
+      "CIRCLE_NOT_CONFIGURED: This organization requires Circle-managed wallets. Ask your server administrator to configure CIRCLE_API_KEY and CIRCLE_ENTITY_SECRET, or explicitly choose External Wallet in advanced account settings."
     );
   }
 
@@ -156,7 +172,36 @@ export class AccountManagementService implements IAccountManagementService {
       throw new Error(`ACCOUNT_CONFLICT_ERROR: Account '${params.accountId}' already exists for company '${companyId}'.`);
     }
 
+    const vaultAddress = process.env.CENTRAL_TREASURY_VAULT_ADDRESS as `0x${string}` | undefined;
+    if (!vaultAddress || !/^0x[a-fA-F0-9]{40}$/.test(vaultAddress)) {
+      throw new Error("ARC_ACCOUNT_REGISTRATION_NOT_CONFIGURED: Set CENTRAL_TREASURY_VAULT_ADDRESS before provisioning operating accounts.");
+    }
+    const circleAdminWalletId = process.env.CIRCLE_ADMIN_WALLET_ID?.trim();
+    const executorPrivateKey = process.env.BIZARC_EXECUTOR_PRIVATE_KEY?.trim();
+    if (this.circleWalletService.isConfigured() ? !circleAdminWalletId : !executorPrivateKey) {
+      throw new Error("ARC_ACCOUNT_REGISTRATION_SIGNER_NOT_CONFIGURED: Configure CIRCLE_ADMIN_WALLET_ID for Circle signing or BIZARC_EXECUTOR_PRIVATE_KEY for an Arc admin signer.");
+    }
+
     const walletInfo = await this.resolveAccountWallet(companyId, params);
+    const formattedAccountId = CentralTreasuryYieldVaultService.formatAccountId(params.accountId.trim());
+    const vaultService = new CentralTreasuryYieldVaultService(vaultAddress);
+    const alreadyRegisteredWallet = await vaultService.getRegisteredAccount(params.accountId.trim());
+    if (alreadyRegisteredWallet.toLowerCase() !== "0x0000000000000000000000000000000000000000") {
+      if (alreadyRegisteredWallet.toLowerCase() !== walletInfo.walletAddress.toLowerCase()) {
+        throw new Error("ARC_ACCOUNT_REGISTRATION_CONFLICT: This account ID is already registered to a different wallet on Arc.");
+      }
+    } else {
+      const registration = await new ArcTransactionExecutor().execute({
+        targetContract: vaultAddress,
+        abi: CentralTreasuryYieldVaultABI,
+        functionName: "registerAccount",
+        args: [formattedAccountId, walletInfo.walletAddress],
+        idempotencyKey: `register_account_${companyId}_${params.accountId.trim()}_${Date.now()}`,
+      }, this.circleWalletService.isConfigured() ? circleAdminWalletId : undefined);
+      if (registration.status !== "CONFIRMED") {
+        throw new Error(`ARC_ACCOUNT_REGISTRATION_FAILED: Registration transaction ${registration.txHash} was not confirmed.`);
+      }
+    }
     const allowYieldSweep =
       params.allowYieldSweep !== undefined
         ? Boolean(params.allowYieldSweep)
@@ -171,6 +216,7 @@ export class AccountManagementService implements IAccountManagementService {
       name: params.name.trim(),
       role: String(params.role).trim().toUpperCase().slice(0, 32),
       wallet_address: walletInfo.walletAddress,
+      circle_wallet_id: walletInfo.circleWalletId ?? null,
       chain_id: Number(params.chainId ?? process.env.ARC_CHAIN_ID ?? 5042002),
       min_operating_floor_usdc: Number(params.minOperatingFloorUsdc ?? 500.0),
       safety_buffer_ratio: Number(params.safetyBufferRatio ?? 1.2),
@@ -187,7 +233,6 @@ export class AccountManagementService implements IAccountManagementService {
       account_declared_policies: {
         ...(params.accountDeclaredPolicies ?? {}),
         allowYieldSweep,
-        ...(walletInfo.circleWalletId ? { circleWalletId: walletInfo.circleWalletId } : {}),
         ...(walletInfo.circleWalletSetId ? { circleWalletSetId: walletInfo.circleWalletSetId } : {}),
       },
     };

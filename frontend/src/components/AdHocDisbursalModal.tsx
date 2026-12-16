@@ -17,7 +17,7 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
   const [sourceAccountId, setSourceAccountId] = useState<string>(
     accounts[0]?.accountId || ""
   );
-  const [rail, setRail] = useState<T.PaymentRail>("DISBURSAL_VAULT");
+  const [rail, setRail] = useState<T.PaymentRail>("CIRCLE_DEVELOPER_CONTROLLED");
   const [category, setCategory] = useState<string>("Operations");
   const [amountUsdc, setAmountUsdc] = useState<string>("500.000000");
   const [invoiceId, setInvoiceId] = useState<string>(`INV-${Date.now().toString().slice(-6)}`);
@@ -269,13 +269,7 @@ export function AdHocDisbursalModal({ onClose }: { onClose: () => void }) {
                   id={id}
                   value={rail}
                   onChange={(val) => setRail(val as T.PaymentRail)}
-                  options={[
-                    { value: "DISBURSAL_VAULT", label: "Disbursal Vault (Arc L1 Native)" },
-                    { value: "GATEWAY_X402", label: "Gateway x402 Nanopayments" },
-                    { value: "MODULAR_SESSION_KEYS", label: "Modular Session Keys (ERC-6900)" },
-                    { value: "ERC3009_AUTHORIZATION", label: "ERC-3009 Gasless Transfer" },
-                    { value: "FIAT_PAYOUT", label: "Circle Mint Payout (ACH / Wire)" },
-                  ]}
+                  options={[{ value: "CIRCLE_DEVELOPER_CONTROLLED", label: "Circle managed wallet (Arc USDC)" }]}
                 />
               )}
             </Field>

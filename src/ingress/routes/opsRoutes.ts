@@ -18,8 +18,8 @@ const VALID_SIGNING_MODES = new Set([
 ]);
 
 const ARC_CHAIN_ID = 5042002;
-const ARC_NETWORK_NAME = "Arc Testnet";
-const ARC_EXPLORER_URL = "https://explorer.testnet.arc.network";
+const ARC_NETWORK_NAME = "Arc Network Testnet";
+const ARC_EXPLORER_URL = "https://explorer.testnet.arc.io";
 const ARC_USDC_PREDEPLOY = "0x3600000000000000000000000000000000000000";
 
 const processStartedAt = Date.now();
@@ -29,7 +29,7 @@ let fallbackLastTickAt: string | null = null;
 let fallbackLastPollAt: string | null = null;
 
 function getArcRpcUrl(): string {
-  return (process.env.ARC_RPC_URL || "https://rpc.testnet.arc.network").trim();
+  return (process.env.ARC_RPC_URL || "https://rpc.testnet.arc.io").trim();
 }
 
 function getNormalizedRole(ctx: RouteContext): string {
@@ -255,10 +255,10 @@ async function buildWalletConfigResponse(tenantId: string) {
   }
 
   const accountMappings = accounts.map((acc) => {
-    const policyCircleId =
-      typeof acc.account_declared_policies?.circleWalletId === "string"
+    const policyCircleId = acc.circle_wallet_id ||
+      (typeof acc.account_declared_policies?.circleWalletId === "string"
         ? acc.account_declared_policies.circleWalletId
-        : null;
+        : null);
     const configuredId = mappingByAccount.has(acc.account_id)
       ? mappingByAccount.get(acc.account_id) ?? null
       : policyCircleId;

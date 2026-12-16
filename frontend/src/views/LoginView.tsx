@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAccount, useConnect, useSignMessage } from "wagmi";
 import { injected } from "wagmi/connectors";
-import { Sun, Moon, Wallet, ShieldCheck, ArrowRight, Sparkles, Lock } from "lucide-react";
+import { Sun, Moon, Wallet, ShieldCheck, ArrowRight, Sparkles, Lock, Eye, EyeOff } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { useTheme } from "../context/ThemeContext";
 import { apiRequest } from "../api/httpClient";
@@ -20,6 +20,7 @@ export function LoginView() {
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaCode, setMfaCode] = useState("");
   const [pendingWalletAuth, setPendingWalletAuth] = useState<{
@@ -352,20 +353,40 @@ export function LoginView() {
 
             <Field label="Password">
               {(id) => (
-                <TextInput
-                  id={id}
-                  type="password"
-                  autoComplete="current-password"
-                  required
-                  placeholder="••••••••••••"
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (mfaRequired) resetMfaChallenge();
-                  }}
-                />
+                <div style={{ position: "relative" }}>
+                  <TextInput
+                    id={id}
+                    type={showPassword ? "text" : "password"}
+                    autoComplete="current-password"
+                    required
+                    placeholder="••••••••••••"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (mfaRequired) resetMfaChallenge();
+                    }}
+                    style={{ paddingRight: 44 }}
+                  />
+                  <button
+                    type="button"
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                    aria-pressed={showPassword}
+                    onClick={() => setShowPassword((visible) => !visible)}
+                    style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", display: "grid", placeItems: "center", padding: 6, border: 0, background: "transparent", color: "var(--ink-2)", cursor: "pointer" }}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
               )}
             </Field>
+
+            {!mfaRequired && (
+              <div style={{ display: "flex", justifyContent: "flex-end", marginTop: -8 }}>
+                <Link to={`/forgot-password?email=${encodeURIComponent(email.trim())}`} style={{ color: "var(--liquid)", fontSize: "0.8rem", fontWeight: 600 }}>
+                  Forgot password?
+                </Link>
+              </div>
+            )}
 
             {mfaRequired && !pendingWalletAuth && (
               <div style={{ display: "grid", gap: 8 }}>
@@ -416,6 +437,12 @@ export function LoginView() {
               </span>
             </Button>
           </form>
+
+          {error?.includes("EMAIL_NOT_VERIFIED") && (
+            <Link to={`/verify-email?email=${encodeURIComponent(email.trim())}`} style={{ color: "var(--liquid)", fontWeight: 600, textAlign: "center" }}>
+              Resend verification email
+            </Link>
+          )}
 
           {/* Divider */}
           <div style={{ display: "flex", alignItems: "center", gap: 12, color: "var(--ink-3)", fontSize: "0.75rem" }}>

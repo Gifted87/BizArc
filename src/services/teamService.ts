@@ -107,6 +107,12 @@ export class TeamService {
 
     let user = await UserRepo.getUserByEmail(invitation.email);
 
+    if (user && !user.email_verified) {
+      throw new Error(
+        "EMAIL_NOT_VERIFIED: Verify your email address before accepting an organization invitation."
+      );
+    }
+
     if (!user) {
       // New user signup via invite
       if (!params.password || params.password.length < 8) {

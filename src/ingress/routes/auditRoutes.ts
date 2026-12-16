@@ -8,9 +8,9 @@ import {
 
 const TX_HASH_REGEX = /^0x[a-fA-F0-9]{64}$/;
 const ARC_TESTNET_CHAIN_ID = 5042002;
-const ARC_TESTNET_NETWORK = "Arc Testnet";
-const ARC_TESTNET_EXPLORER_URL = "https://testnet.arcscan.app";
-const DEFAULT_ARC_RPC_URL = "https://rpc.testnet.arc.network";
+const ARC_TESTNET_NETWORK = "Arc Network Testnet";
+const ARC_TESTNET_EXPLORER_URL = "https://explorer.testnet.arc.io";
+const DEFAULT_ARC_RPC_URL = "https://rpc.testnet.arc.io";
 
 function parsePagination(url: URL): { limit: number; offset: number } {
   const rawLimit = Number(url.searchParams.get("limit") ?? 50);

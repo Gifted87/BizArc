@@ -224,7 +224,7 @@ function sseTone(status: string): Tone {
 }
 
 export function SystemHealthView() {
-  const { sseStatus, llmMode, circuitBreakerTripped, circuitBreakerReason } = useTreasury();
+  const { sseStatus, llmMode, llmConfigured, llmSimulationAllowed, circuitBreakerTripped, circuitBreakerReason } = useTreasury();
 
   const [health, setHealth] = useState<HealthCheckDto | null>(null);
   const [network, setNetwork] = useState<SystemNetworkDto | null>(null);
@@ -462,9 +462,21 @@ export function SystemHealthView() {
 
                 <dt>Swarm LLM Mode</dt>
                 <dd>
-                  <Badge tone={llmMode === "live" ? "auto" : "info"}>
+                  <Badge
+                    tone={
+                      llmSimulationAllowed && llmMode === "simulated"
+                        ? "info"
+                        : llmConfigured
+                        ? "auto"
+                        : "gate"
+                    }
+                  >
                     <Cpu size={12} />
-                    {llmMode === "live" ? "LIVE" : "SIMULATED"}
+                    {llmSimulationAllowed && llmMode === "simulated"
+                      ? "SIMULATED (DEMO)"
+                      : llmConfigured
+                      ? "LIVE"
+                      : "SETUP REQUIRED"}
                   </Badge>
                 </dd>
 

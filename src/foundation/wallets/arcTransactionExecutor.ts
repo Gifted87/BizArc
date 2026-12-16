@@ -38,10 +38,10 @@ export class ArcTransactionExecutor {
     return this.circleWallet;
   }
 
-  public async execute(request: WalletExecutionRequest): Promise<WalletExecutionResult> {
+  public async execute(request: WalletExecutionRequest, preferredCircleWalletId?: string): Promise<WalletExecutionResult> {
     if (this.circleWallet.isConfigured()) {
       try {
-        let walletId = process.env.CIRCLE_WALLET_ID;
+        let walletId = preferredCircleWalletId || process.env.CIRCLE_WALLET_ID;
         if (!walletId) {
           const wallets = await this.circleWallet.listWallets();
           if (wallets.length > 0) {

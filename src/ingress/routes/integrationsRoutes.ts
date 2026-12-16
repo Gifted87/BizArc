@@ -359,7 +359,7 @@ const CONNECTOR_CATALOG: ConnectorCatalogEntry[] = [
     description: "Dedicated JSON-RPC node endpoint for Arc Testnet / Mainnet state and tx broadcast.",
     category: "ONCHAIN_COMPLIANCE",
     fields: [
-      { key: "rpcUrl", label: "RPC URL", secret: false, required: true, placeholder: "https://rpc.testnet.arc.network" },
+      { key: "rpcUrl", label: "RPC URL", secret: false, required: true, placeholder: "https://rpc.testnet.arc.io" },
       { key: "apiKey", label: "RPC API Key", secret: true, required: false, placeholder: "Optional bearer/API key" },
       { key: "chainId", label: "Chain ID", secret: false, required: false, placeholder: "5042002" },
     ],

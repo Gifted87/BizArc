@@ -1,6 +1,6 @@
 # BizArc — Autonomous Treasury & Financial Operations Platform
 
-BizArc is a multi-tenant autonomous treasury, payables, and yield management platform built with TypeScript, PostgreSQL, Solidity smart contracts on **Arc L1** (USDC native gas), Circle Developer-Controlled Wallets / CCTP / Mint payment rails, and a React + Vite + Wagmi web console.
+BizArc is a multi-tenant treasury, payables, and yield management platform built with TypeScript, PostgreSQL, Solidity smart contracts, Circle Developer-Controlled Wallets, and a React + Vite + Wagmi web console. The app is configured for Arc Testnet by default.
 
 ---
 
@@ -9,12 +9,15 @@ BizArc is a multi-tenant autonomous treasury, payables, and yield management pla
 - **Clean Empty Tenant Provisioning**: New organizations start with `0` accounts, `0` vendors, and `0` liabilities—supporting sole proprietorships, LLCs, corporations, partnerships, and foundations alike without hardcoded presets or payroll assumptions.
 - **5-Step PostgreSQL-Persisted Onboarding**:
   1. **Organization & Posture** — Legal entity structure, runway horizon, safety buffer multiplier, and yield sweep guardrails.
-  2. **Accounts & Funding** — Interactive operating account creation with embedded **Operating Account Caps & Floors** (`minOperatingFloorUsdc`, `safetyBufferRatio`, per-tx/daily/weekly/monthly spend caps, ring-fencing, yield limits), real custody wallet binding (user `0x...` EOA or Circle Developer-Controlled Wallets SDK), and immediate per-account deposit coordinates (Arc L1 USDC, CCTP, Circle Mint FedWire/ACH, Card On-Ramp).
+  2. **Accounts & Funding** — Interactive operating account creation with account caps and floors, per-account Circle Developer-Controlled Wallet provisioning, and account-specific funding instructions.
   3. **Liabilities & Automation Rules** — Recurring vendor obligations attached per operating account with embedded **Liability & Invoice Automation Math** (expected baseline, price-creep tolerance %, auto-pay ceiling, pre-flight recall lead time, early-pay discount %, 3-way match, and payee-change auto-freeze).
   4. **Approver & Yield Vault** — EIP-712 hardware/EOA signing approver registration and smart contract vault binding.
   5. **Review & Activate** — Persisted summary with live balance refresh and atomic ledger genesis activation.
 - **USYC Yield & Dynamic Liquidity Recall**: Continuous surplus sweeping into ERC-4626 tokenized treasury vaults with automated pre-flight recalls ahead of scheduled obligations, reconciled into **Total Balance**, **Available Cash**, and **Earning Yield (USYC)**.
-- **Multi-Rail Settlement & Two-Layer Authorization**: Supports 5 payment rails (`DISBURSAL_VAULT`, `MODULAR_SESSION_KEY`, `ERC3009_AUTHORIZATION`, `GATEWAY_X402`, and `FIAT_PAYOUT`) alongside Layer-1 policy enforcement and Layer-2 EIP-712 Standardized Permission Request (SPRS) human co-signing.
+- **Circle Wallet Vendor Payouts**: All automated and manual vendor payouts are USDC transfers from the paying organization's Circle Developer-Controlled Wallet on Arc. Funding methods are handled separately as deposits into accounts. Waterfall funding transfers between Circle-managed account wallets before the vendor payout. Unsupported legacy payout endpoints are disabled.
+- **Two-Layer Authorization**: Policy enforcement and human approval (SPRS) gate account movements and payouts.
+- **Email Account Security**: Password signups require email verification. Users can request a single-use password reset link; existing sessions are invalidated after a password reset.
+- **Organization LLM Setup**: Real organizations require a configured LLM provider. Simulated LLM behavior is reserved for the seeded demo tenant.
 - **Cryptographic Double-Entry Audit**: PostgreSQL master journal with sequential SHA-256 hash chaining, emergency circuit breaker controls, RBAC team management, and scoped tenant API keys.
 
 ---
@@ -37,8 +40,8 @@ BizArc is a multi-tenant autonomous treasury, payables, and yield management pla
 - **Node.js** (v20+ recommended) and **npm**
 - **PostgreSQL** (local or Docker)
 - Optional integrations depending on enabled flows:
-  - **Arc L1 RPC** & deployed vault addresses (`ARC_RPC_URL`, `CENTRAL_TREASURY_VAULT_ADDRESS`, `DISBURSAL_VAULT_ADDRESS`)
-  - **Circle Developer-Controlled Wallets / Mint** (`CIRCLE_API_KEY`, `CIRCLE_ENTITY_SECRET`, `CIRCLE_WALLET_SET_ID`, `CIRCLE_MINT_FEDWIRE_ROUTING`, `CIRCLE_MINT_FEDWIRE_ACCOUNT`)
+  - **Arc Testnet RPC** and deployed vault addresses (`ARC_RPC_URL`, `CENTRAL_TREASURY_VAULT_ADDRESS`, `DISBURSAL_VAULT_ADDRESS`)
+  - **Circle Developer-Controlled Wallets** (`CIRCLE_API_KEY`, `CIRCLE_ENTITY_SECRET`); Circle credentials are required to provision managed accounts and execute payouts.
   - **Live LLM Provider** (`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `LLM_API_KEY`)
 
 ---
@@ -52,7 +55,9 @@ npm install
 cp .env.production.example .env
 ```
 
-Configure `DATABASE_URL` (or `PGHOST`/`PGPORT`/`PGDATABASE`/`PGUSER`/`PGPASSWORD`) and your secret keys (`JWT_SECRET`, `ENCRYPTION_KEY`) in `.env`. Never commit `.env` or signing keys.
+Configure `DATABASE_URL` (or `PGHOST`/`PGPORT`/`PGDATABASE`/`PGUSER`/`PGPASSWORD`), `JWT_SECRET`, `ENCRYPTION_KEY`, and Circle Developer-Controlled Wallet credentials in `.env`. Arc Testnet uses chain ID `5042002` and RPC URL `https://rpc.testnet.arc.io`. Never commit `.env` or signing keys.
+
+Account signup and recovery email support Resend or SMTP. Configure the provider credentials, a verified `EMAIL_FROM` sender, and the public frontend `APP_BASE_URL`; signup remains blocked until these are configured. New password accounts must verify their email before they can sign in. Password reset links expire after one hour and verification links after 24 hours.
 
 ### 2. Run Database Migrations
 

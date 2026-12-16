@@ -44,6 +44,7 @@ export function AccountConfigModal({ account, onClose, onSaved }: AccountConfigM
   const [roleSelect, setRoleSelect] = useState(isKnownInitialRole ? initialRole : "CUSTOM");
   const [customRole, setCustomRole] = useState(isKnownInitialRole ? "" : initialRole);
   const [walletAddress, setWalletAddress] = useState(account?.address || "");
+  const [walletMode, setWalletMode] = useState<"CIRCLE" | "EXTERNAL">("CIRCLE");
 
   // Operating Account Caps & Floors (per-account)
   const [minFloorUsdc, setMinFloorUsdc] = useState("500.000000");
@@ -182,7 +183,8 @@ export function AccountConfigModal({ account, onClose, onSaved }: AccountConfigM
         accountId: generatedId,
         name: name.trim(),
         role: resolvedRole,
-        ...(trimmedAddr ? { walletAddress: trimmedAddr } : {}),
+        walletMode,
+        ...(walletMode === "EXTERNAL" && trimmedAddr ? { walletAddress: trimmedAddr } : {}),
         minOperatingFloorUsdc: floor,
         safetyBufferRatio: buffer,
         perTxCapUsdc: Number.isFinite(perTx) ? perTx : 1000,
@@ -255,7 +257,7 @@ export function AccountConfigModal({ account, onClose, onSaved }: AccountConfigM
           <div>
             <h2 style={{ margin: 0, fontSize: "1.1rem", fontFamily: "var(--font-serif)" }}>
               {createdAccount
-                ? `Account Ready — ${createdAccount.name}`
+                ? `Account Ready - ${createdAccount.name}`
                 : isEditing
                 ? `Configure ${account?.name}`
                 : "Open Operating Account & Set Caps"}
@@ -276,7 +278,7 @@ export function AccountConfigModal({ account, onClose, onSaved }: AccountConfigM
               color: "var(--muted)",
             }}
           >
-            ✕
+            X
           </button>
         </header>
 
@@ -374,41 +376,52 @@ export function AccountConfigModal({ account, onClose, onSaved }: AccountConfigM
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                     <strong style={{ fontSize: "0.86rem", display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Wallet size={14} /> Arc L1 Custody Wallet Address
+                      <Wallet size={14} /> Circle Managed Arc L1 Wallet
                     </strong>
-                    {isConnected && connectedWallet ? (
+                    {false && isConnected && connectedWallet ? (
                       <Button
                         variant="quiet"
                         type="button"
-                        onClick={() => setWalletAddress(connectedWallet)}
+                        onClick={() => { setWalletMode("EXTERNAL"); setWalletAddress(connectedWallet); }}
                       >
-                        Use Connected ({connectedWallet.slice(0, 6)}…{connectedWallet.slice(-4)})
+                        Use Connected ({connectedWallet.slice(0, 6)}...{connectedWallet.slice(-4)})
                       </Button>
                     ) : (
                       <Button
                         variant="secondary"
                         type="button"
                         loading={connectingWallet}
-                        onClick={() => connect({ connector: injected() })}
+                        onClick={() => { setWalletMode("EXTERNAL"); connect({ connector: injected() }); }}
                       >
                         Connect Wallet
                       </Button>
                     )}
                   </div>
+                  <div style={{ fontSize: "0.82rem", color: "var(--muted)" }}>BizArc automatically provisions this account wallet through Circle.</div>
+                  <details>
+                    <summary style={{ cursor: "pointer", fontSize: "0.82rem" }}>Advanced: connect an external wallet</summary>
+                    <Button variant="secondary" type="button" loading={connectingWallet} onClick={() => {
+                      setWalletMode("EXTERNAL");
+                      if (isConnected && connectedWallet) setWalletAddress(connectedWallet);
+                      else connect({ connector: injected() });
+                    }}>
+                      {isConnected && connectedWallet ? "Use Connected Wallet" : "Connect External Wallet"}
+                    </Button>
                   <Field
-                    label="Account Wallet Address (0x...)"
-                    hint="Enter or connect a real Arc L1 wallet address, or leave blank if Circle Programmable Wallets are configured on the server."
+                    label="External Arc wallet address (advanced)"
+                    hint="External wallets are not managed by Circle."
                   >
                     {(id) => (
                       <TextInput
                         id={id}
                         value={walletAddress}
-                        onChange={(e) => setWalletAddress(e.target.value)}
-                        placeholder="0x... (optional only when Circle auto-provisioning is enabled)"
+                        onChange={(e) => { setWalletMode("EXTERNAL"); setWalletAddress(e.target.value); }}
+                        placeholder="0x..."
                         className="bz-hash"
                       />
                     )}
                   </Field>
+                  </details>
                   {isEditing ? null : (
                     <Field label="Account ID (optional slug)" hint="Leave blank to auto-generate">
                       {(id) => (

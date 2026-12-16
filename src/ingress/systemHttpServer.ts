@@ -1184,12 +1184,70 @@ export class SystemHttpServer {
         });
         return this.sendJson(req, res, 201, {
           success: true,
-          token: result.sessionToken,
-          session: result.sessionToken,
           ...result,
+          message: result.verificationEmailSent
+            ? "Account created. Check your email for a verification link before signing in."
+            : "Account created, but the verification email could not be delivered. Request a new link from the verification page.",
         });
       } catch (err: any) {
-        return this.sendJson(req, res, 400, { success: false, error: err.message });
+        const status = String(err?.message || "").startsWith("EMAIL_DELIVERY_NOT_CONFIGURED") ? 503 : 400;
+        return this.sendJson(req, res, status, { success: false, error: err.message });
+      }
+    }
+
+    if ((pathname === "/api/auth/verify-email" || pathname === "/api/v1/auth/verify-email") && method === "POST") {
+      try {
+        const body = await this.parseBody(req);
+        const verified = await AuthService.verifyEmail(body.token);
+        if (!verified) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "INVALID_OR_EXPIRED_TOKEN",
+            message: "This verification link is invalid, expired, or has already been used.",
+          });
+        }
+        return this.sendJson(req, res, 200, { success: true, message: "Email verified. You can now sign in." });
+      } catch (err: any) {
+        return this.sendJson(req, res, 400, { success: false, error: err.message || "Email verification failed." });
+      }
+    }
+
+    if ((pathname === "/api/auth/resend-verification" || pathname === "/api/v1/auth/resend-verification") && method === "POST") {
+      const body = await this.parseBody(req);
+      await AuthService.resendVerification(body.email || "");
+      return this.sendJson(req, res, 200, {
+        success: true,
+        message: "If the address belongs to an unverified account, a verification link will be sent.",
+      });
+    }
+
+    if ((pathname === "/api/auth/forgot-password" || pathname === "/api/v1/auth/forgot-password") && method === "POST") {
+      const body = await this.parseBody(req);
+      await AuthService.requestPasswordReset(body.email || "");
+      return this.sendJson(req, res, 200, {
+        success: true,
+        message: "If an account exists for that address, password reset instructions will be sent.",
+      });
+    }
+
+    if ((pathname === "/api/auth/reset-password" || pathname === "/api/v1/auth/reset-password") && method === "POST") {
+      try {
+        const body = await this.parseBody(req);
+        const reset = await AuthService.resetPassword(body.token, body.password || body.newPassword);
+        if (!reset) {
+          return this.sendJson(req, res, 400, {
+            success: false,
+            error: "INVALID_OR_EXPIRED_TOKEN",
+            message: "This password reset link is invalid, expired, or has already been used.",
+          });
+        }
+        return this.sendJson(req, res, 200, {
+          success: true,
+          message: "Password updated. Sign in again with your new password.",
+        });
+      } catch (err: any) {
+        const message = err?.message || "Password reset failed.";
+        return this.sendJson(req, res, 400, { success: false, error: message });
       }
     }
 
@@ -1216,6 +1274,13 @@ export class SystemHttpServer {
             success: false,
             mfaRequired: true,
             error: "MFA_REQUIRED",
+            message: msg,
+          });
+        }
+        if (typeof msg === "string" && msg.startsWith("EMAIL_NOT_VERIFIED")) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: "EMAIL_NOT_VERIFIED",
             message: msg,
           });
         }
@@ -1287,6 +1352,14 @@ export class SystemHttpServer {
 
         const email = `${address.slice(0, 10)}@wallet.bizarc.local`;
         let user = await UserRepo.getUserByEmail(email);
+
+        if (user && !user.email_verified) {
+          return this.sendJson(req, res, 403, {
+            success: false,
+            error: "EMAIL_NOT_VERIFIED",
+            message: "Verify the email address on this account before signing in with a wallet.",
+          });
+        }
 
         if (user && user.mfa_enabled && user.mfa_secret) {
           const rawCode = body.mfaCode || body.totpCode || body.code;

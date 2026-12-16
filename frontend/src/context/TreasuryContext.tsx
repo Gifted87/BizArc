@@ -86,6 +86,8 @@ export interface TreasuryContextType {
   // Live SSE, API Errors & Runtime Telemetry
   sseStatus: SseStatus;
   llmMode: "live" | "simulated";
+  llmSimulationAllowed: boolean;
+  llmConfigured: boolean;
   llmModeLoading: boolean;
   toggleLlmMode: () => Promise<{ success: boolean; error?: string }>;
   apiError: string | null;
@@ -368,6 +370,8 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
   const [shortfalls, setShortfalls] = useState<any[]>([]);
   const [isLiveBackend, setIsLiveBackend] = useState<boolean>(false);
   const [llmMode, setLlmMode] = useState<"live" | "simulated">("live");
+  const [llmSimulationAllowed, setLlmSimulationAllowed] = useState<boolean>(false);
+  const [llmConfigured, setLlmConfigured] = useState<boolean>(false);
   const [llmModeLoading, setLlmModeLoading] = useState<boolean>(false);
   const [apiError, setApiError] = useState<string | null>(null);
   const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
@@ -462,10 +466,20 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
     }
   }, [auth.tenant, isDemo]);
 
-  // Fetch LLM inference mode config on mount/auth (when !demoMode)
+  // Fetch LLM inference mode config on mount/auth
   useEffect(() => {
-    if (isDemo) return;
-    if (!auth.isAuthenticated && !auth.token) return;
+    if (!auth.isAuthenticated && !auth.token) {
+      setLlmMode("live");
+      setLlmSimulationAllowed(false);
+      setLlmConfigured(false);
+      return;
+    }
+
+    // Reset tenant-derived status before loading the next tenant's config so a
+    // prior demo tenant's simulation permission cannot leak across tenant switches.
+    setLlmMode("live");
+    setLlmSimulationAllowed(false);
+    setLlmConfigured(false);
 
     let cancelled = false;
     (async () => {
@@ -474,28 +488,36 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
       });
       if (cancelled) return;
       if (res.success) {
+        const simAllowed = Boolean(
+          res.simulationAllowed ?? res.data?.simulationAllowed ?? res.config?.simulationAllowed ?? false
+        );
+        const configured = Boolean(
+          res.configured ?? res.data?.configured ?? res.config?.configured ?? res.config?.hasApiKey ?? false
+        );
         const parsed = parseLlmModeResponse(res);
-        if (parsed) {
-          setLlmMode(parsed);
-        }
+        setLlmSimulationAllowed(simAllowed);
+        setLlmConfigured(configured);
+        setLlmMode(simAllowed && parsed ? parsed : "live");
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [isDemo, auth.isAuthenticated, auth.token, auth.tenant?.companyId]);
+  }, [auth.isAuthenticated, auth.token, auth.tenant?.companyId]);
 
   const toggleLlmMode = useCallback(async (): Promise<{
     success: boolean;
     error?: string;
   }> => {
-    const nextLive = llmMode !== "live";
-    if (isDemo) {
-      setLlmMode(nextLive ? "live" : "simulated");
-      return { success: true };
+    if (!llmSimulationAllowed) {
+      const errMsg =
+        "LLM_SIMULATION_FORBIDDEN: Simulated LLM mode is restricted strictly to the seeded demo organization.";
+      pushErrorToast("Simulation Unavailable", errMsg);
+      return { success: false, error: errMsg };
     }
 
+    const nextLive = llmMode !== "live";
     setLlmModeLoading(true);
     try {
       const res = await apiRequest("/api/swarm/llm-config", {
@@ -509,8 +531,16 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
       });
 
       if (res.success) {
+        const simAllowed = Boolean(
+          res.simulationAllowed ?? res.data?.simulationAllowed ?? res.config?.simulationAllowed ?? llmSimulationAllowed
+        );
+        const configured = Boolean(
+          res.configured ?? res.data?.configured ?? res.config?.configured ?? res.config?.hasApiKey ?? false
+        );
         const parsed = parseLlmModeResponse(res);
-        setLlmMode(parsed ?? (nextLive ? "live" : "simulated"));
+        setLlmSimulationAllowed(simAllowed);
+        setLlmConfigured(configured);
+        setLlmMode(simAllowed && parsed ? parsed : "live");
         setApiError(null);
         return { success: true };
       }
@@ -527,7 +557,7 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
     } finally {
       setLlmModeLoading(false);
     }
-  }, [llmMode, isDemo, auth.tenant?.companyId, company.companyId, pushErrorToast]);
+  }, [llmMode, llmSimulationAllowed, auth.tenant?.companyId, company.companyId, pushErrorToast]);
 
   const refreshData = useCallback(async () => {
     if (isDemo) return;
@@ -589,7 +619,9 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
 
         const detectedLlm = parseLlmModeResponse(distRes) ?? parseLlmModeResponse(dist);
         if (detectedLlm) {
-          setLlmMode(detectedLlm);
+          // Distribution payloads can be stale or reflect a global runtime mode.
+          // Never let them put a real/new tenant's UI into simulated mode.
+          setLlmMode(llmSimulationAllowed ? detectedLlm : "live");
         }
       } else {
         setIsLiveBackend(false);
@@ -671,7 +703,7 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
     } finally {
       setIsLoadingData(false);
     }
-  }, [isDemo, auth.isAuthenticated, auth.token, auth.tenant?.companyId, company.companyId, pushErrorToast]);
+  }, [isDemo, auth.isAuthenticated, auth.token, auth.tenant?.companyId, company.companyId, llmSimulationAllowed, pushErrorToast]);
 
   useEffect(() => {
     if (!isDemo && !auth.isAuthenticated && !auth.token) {
@@ -1255,6 +1287,8 @@ export function TreasuryProvider({ children }: { children: ReactNode }) {
         auditEvents,
         sseStatus,
         llmMode,
+        llmSimulationAllowed,
+        llmConfigured,
         llmModeLoading,
         toggleLlmMode,
         apiError,

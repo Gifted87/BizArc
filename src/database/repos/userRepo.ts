@@ -11,7 +11,9 @@ export interface UserRecord {
   mfa_enabled: boolean;
   mfa_secret?: string;
   mfa_pending_secret?: string;
-  status: "ACTIVE" | "LOCKED" | "DEACTIVATED";
+  status: "ACTIVE" | "PENDING_VERIFICATION" | "LOCKED" | "DEACTIVATED";
+  email_verified: boolean;
+  email_verified_at?: Date | null;
   created_at?: Date;
   updated_at?: Date;
 }
@@ -42,14 +44,17 @@ export class UserRepo {
     is_system_admin?: boolean;
     mfa_enabled?: boolean;
     mfa_secret?: string;
-    status?: "ACTIVE" | "LOCKED" | "DEACTIVATED";
+    email_verified?: boolean;
+    email_verified_at?: Date | null;
+    status?: "ACTIVE" | "PENDING_VERIFICATION" | "LOCKED" | "DEACTIVATED";
   }): Promise<UserRecord> {
     const userId = data.user_id || `usr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const text = `
       INSERT INTO users (
         user_id, email, password_hash, full_name, avatar_url, phone_number,
-        is_system_admin, mfa_enabled, mfa_secret, status, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
+        is_system_admin, mfa_enabled, mfa_secret, email_verified, email_verified_at,
+        status, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
       RETURNING *;
     `;
     const values = [
@@ -62,6 +67,8 @@ export class UserRepo {
       data.is_system_admin || false,
       data.mfa_enabled || false,
       data.mfa_secret || null,
+      data.email_verified ?? true,
+      data.email_verified_at || null,
       data.status || "ACTIVE",
     ];
 

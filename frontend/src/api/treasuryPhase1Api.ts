@@ -726,6 +726,7 @@ export interface OnboardingAccountDto {
   name: string;
   role: string;
   walletAddress: string;
+  circleWalletId?: string | null;
   chainId: number;
   minOperatingFloorUsdc: number;
   safetyBufferRatio: number;

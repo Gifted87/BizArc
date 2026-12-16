@@ -453,10 +453,7 @@ export function LiabilitiesView({
           onChange={setFilterRail}
           options={[
             { value: "ALL", label: "All Payment Rails" },
-            ...(Object.keys(RAIL_LABEL) as T.PaymentRail[]).map((r) => ({
-              value: r,
-              label: RAIL_LABEL[r],
-            })),
+            { value: "CIRCLE_DEVELOPER_CONTROLLED", label: RAIL_LABEL.CIRCLE_DEVELOPER_CONTROLLED },
           ]}
         />
 
